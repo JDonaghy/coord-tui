@@ -789,7 +789,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.60.2",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2509,8 +2509,9 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quadraui"
-version = "0.11.0"
-source = "git+https://github.com/JDonaghy/quadraui?rev=e1cbff3491d7d540c97e261c4046b6743fe63a53#e1cbff3491d7d540c97e261c4046b6743fe63a53"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "644fd11f2d86b8906107a526bb5f401c76eb4340298ed71e0287d9b19dd07d30"
 dependencies = [
  "arboard",
  "core-foundation 0.9.4",

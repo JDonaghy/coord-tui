@@ -65,14 +65,12 @@ test-support = []
 # (#424) can host a live shell inside the TUI. Always-on — the feature
 # pulls in `portable-pty` + `vt100`, which are small native deps.
 #
-# Pinned to a quadraui git rev on `develop` (the widget-contract
-# migration) until quadraui 0.12.0 is published to crates.io; the pin then
-# becomes `version = "0.12"`. Bumping the rev is a deliberate, separate
-# commit — see the `tui-quadraui-workflow` skill. To build against a local
-# quadraui checkout during co-development, use the opt-in `.cargo/config.toml`
-# `paths` override (`cargo-config-local-quadraui.toml.example`), never an
-# edit to `rev`.
-quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "e1cbff3491d7d540c97e261c4046b6743fe63a53", features = ["terminal"] }
+# From crates.io at 0.12 (the widget-contract release). Bumping the
+# version is a deliberate, separate commit — see the `tui-quadraui-workflow`
+# skill. To build against a local quadraui checkout during co-development,
+# use the opt-in `.cargo/config.toml` `paths` override
+# (`cargo-config-local-quadraui.toml.example`), never an edit here.
+quadraui = { version = "0.12", features = ["terminal"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

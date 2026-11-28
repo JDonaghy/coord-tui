@@ -2747,6 +2747,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
         BoardData {
             assignments: vec![work],
@@ -6066,6 +6067,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         }
     }
 
@@ -7857,6 +7859,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // Has assignment → in-progress, even though status:ready label is set.
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
@@ -8436,6 +8439,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
         assert_eq!(section, "new");
@@ -8575,6 +8579,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // is_closed wins over has-assignment.
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
@@ -8847,6 +8852,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
 
         // With no queue entry but a merged work assignment, Merge stage → Done.
@@ -9981,6 +9987,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         }
     }
 
@@ -14497,6 +14504,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert!(app.issue_has_any_assignment(issue));
@@ -14594,6 +14602,7 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
             });
         }
         let issue = &app.pipeline_issues[0];
@@ -14685,6 +14694,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // Same issue number but different repo — should be excluded.
         app.data.assignments.push(Assignment {
@@ -14765,6 +14775,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];  // coord_repo = Some("api")
         let total = app.issue_total_cost(issue).expect("should have cost");
@@ -14856,6 +14867,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // Interactive session — cost_usd is None (Max subscription).
         app.data.assignments.push(Assignment {
@@ -14936,6 +14948,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         let total = app.issue_total_cost(issue).expect("should have cost from auto assignment");
@@ -15032,6 +15045,7 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
             });
         }
         let issue = &app.pipeline_issues[0];
@@ -15122,6 +15136,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // Same issue number, different repo — should be excluded.
         app.data.assignments.push(Assignment {
@@ -15202,6 +15217,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];  // coord_repo = Some("api")
         assert_eq!(app.issue_total_tokens(issue), 1200, "expected 1000+200=1200 for api repo only");
@@ -15301,6 +15317,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -15400,6 +15417,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.derive_current_stage(issue), "done");
@@ -15613,6 +15631,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         // Work stage ran → Done.
@@ -15736,6 +15755,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Active);
@@ -15822,6 +15842,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -15913,6 +15934,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         // Newer successful retry.
         app.data.assignments.push(Assignment {
@@ -15993,6 +16015,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -16081,6 +16104,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         // issue.coord_repo == "api", assignment.repo == "different-repo" →
@@ -16251,6 +16275,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         assert_eq!(view.stages[0].label, "Work");
@@ -16359,6 +16384,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         app.data.assignments.push(Assignment {
             id: "r1".to_string(),
@@ -16438,6 +16464,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         // Work + Review done; Merge is Pending (no merge_queue entry yet) and
@@ -17353,6 +17380,7 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
             });
         }
         app.data.merge_queue.push(MergeQueueEntry {
@@ -17471,6 +17499,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         assert_eq!(view.stages[0].status, StageStatus::Failed);
@@ -17603,6 +17632,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         for stage in &view.stages {
@@ -17743,6 +17773,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "plan"), StageStatus::Done);
@@ -17837,6 +17868,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0].clone();
         let id = app.find_done_plan_assignment_id(issue, "api");
@@ -17925,6 +17957,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
         let issue = &app.pipeline_issues[0].clone();
         assert_eq!(app.find_done_plan_assignment_id(issue, "api"), None);
@@ -25101,6 +25134,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         }];
 
         let result = parse_session_summaries_from_comments(&comments, &assignments);
@@ -25272,6 +25306,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
         let result = parse_session_summaries_from_comments(&comments, &[fix_assignment]);
         assert_eq!(result.len(), 1);
@@ -25484,6 +25519,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         let data = BoardData {
@@ -25625,6 +25661,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
         let sibling = Assignment {
             id: "41249c1cebbd".to_string(),
@@ -25706,6 +25743,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         let data = BoardData {
@@ -25843,6 +25881,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         let data = BoardData {
@@ -26458,6 +26497,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         let data = BoardData {
@@ -26934,6 +26974,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
         let mut app = make_test_app(BoardData {
             assignments: vec![work_assignment],
@@ -36915,6 +36956,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         // Review for the fix — approved.
@@ -36996,6 +37038,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         };
 
         // The merge queue has the ORIGINAL work (different aid, same branch).
@@ -37154,6 +37197,7 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
 
         // Model-level assertions on the plain `CoordApp` — `driver.app()`
@@ -41843,6 +41887,7 @@ Milestone tracking issue.
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
         });
 
         assert!(app.maybe_bind_pending_milestone_chat());

@@ -1143,6 +1143,7 @@ pub fn make_assignment_typed(
         premise_rechecked_at: None,
         premise_rechecked_reason: None,
         test_confirmation: None,
+        review_scoped_work_id: None,
     }
 }
 

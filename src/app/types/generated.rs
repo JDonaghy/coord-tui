@@ -390,6 +390,10 @@ pub struct Assignment {
     #[allow(dead_code)]
     #[serde(default)]
     pub(crate) test_confirmation: Option<String>,
+    /// Wire field from `coord.board_schema` (#1941) — no TUI consumer yet.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) review_scoped_work_id: Option<String>,
     /// #1337: true when the daemon bounded `review_findings` on the /board
     /// wire (the collection carries a preview; the full body lives on
     /// `GET /assignment/{id}`).  Absent (→ false) on pre-#1337 daemons and
@@ -793,4 +797,8 @@ pub(crate) struct BoardDriveQueueEntry {
     #[allow(dead_code)]
     #[serde(default)]
     pub(crate) legs_at_enqueue: i64,
+    /// Wire field from `coord.board_schema` (#1941) — no TUI consumer yet.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) intervention_json: Option<serde_json::Value>,
 }

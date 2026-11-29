@@ -7861,7 +7861,7 @@ impl CoordApp {
         let rows = self.doc_tab_picker_rows(scope, pane);
         let show_repo = doc_tabs::doc_tab_picker_show_repo(&rows);
         let filtered = doc_tabs::filter_doc_tab_picker_rows(rows, query);
-        doc_tabs::doc_tab_picker_items(&filtered, show_repo)
+        doc_tabs::doc_tab_picker_items(&filtered, show_repo, &known_repos(&self.data))
     }
 
     /// Popup geometry for the picker — the same centered-inset formula as

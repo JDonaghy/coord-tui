@@ -691,6 +691,33 @@ impl CoordApp {
         rows
     }
 
+    /// #130: the repo set [`repo_alias`] disambiguates every Queue-grid
+    /// alias against — the `Issue`/`After` cells (`queue_row`,
+    /// `queue_epic_cell`) and the per-repo ceiling summary
+    /// (`concurrency_readout_text`/`_lines`) all call through here, so one
+    /// repo can never read as two different aliases on a single render of
+    /// this panel.
+    ///
+    /// Starts from [`known_repos`] (the Board/Pipeline union of machines,
+    /// assignments and open issues) and adds every repo named in
+    /// `data.drive_queue` itself — a row's own `repo_name` and the repo half
+    /// of any `after` pre-req — so a repo that is queued but not (yet)
+    /// surfaced anywhere else still disambiguates correctly instead of
+    /// quietly falling back to its bare, possibly-colliding initials.
+    pub(crate) fn drive_queue_alias_repos(&self) -> Vec<String> {
+        let mut set: std::collections::BTreeSet<String> =
+            known_repos(&self.data).into_iter().collect();
+        for e in &self.data.drive_queue {
+            set.insert(e.repo_name.clone());
+            for a in &e.after {
+                if let Some((repo, _)) = a.split_once('#') {
+                    set.insert(repo.to_string());
+                }
+            }
+        }
+        set.into_iter().collect()
+    }
+
     /// Is (repo, issue) already queued? Drives the Pipeline menu's
     /// "Add to drive queue" ⇄ "Remove from drive queue" swap.
     ///
@@ -1296,6 +1323,10 @@ impl CoordApp {
         let work_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "work");
         let smoke_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "smoke");
         let review_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "review");
+        // #130: ONE repo list for every alias on this row — `Issue` and
+        // `After` must never disagree about what `Q`-colliding repo a given
+        // entry's key names.
+        let alias_repos = self.drive_queue_alias_repos();
         QueueRow {
             repo_name: e.repo_name.clone(),
             issue_number: e.issue_number,
@@ -1314,7 +1345,7 @@ impl CoordApp {
                 // make scannable. Do not "restore consistency" with the
                 // other `or_dash`-wrapped cells here.
                 self.queue_epic_cell(&e.repo_name, e.issue_number),
-                alias_queue_key(&e.key()),
+                alias_queue_key(&e.key(), &alias_repos),
                 or_dash(self.queue_issue_title(&e.repo_name, e.issue_number)),
                 or_dash(queue_state_cell(e)),
                 or_dash(self.queue_live_machine(e).unwrap_or_default()),
@@ -1324,7 +1355,7 @@ impl CoordApp {
                 or_dash(
                     e.after
                         .iter()
-                        .map(|a| alias_queue_key(a))
+                        .map(|a| alias_queue_key(a, &alias_repos))
                         .collect::<Vec<_>>()
                         .join(", "),
                 ),
@@ -1399,7 +1430,7 @@ impl CoordApp {
         if repo_cap > 0 && repo_occ >= repo_cap {
             return Some(format!(
                 "{} at capacity ({repo_occ}/{repo_cap}) — waiting for a free slot",
-                repo_alias(&e.repo_name)
+                repo_alias(&e.repo_name, &self.drive_queue_alias_repos())
             ));
         }
         None
@@ -1458,7 +1489,7 @@ impl CoordApp {
             .find(|ec| {
                 ec.repo_name == repo && ec.children.iter().any(|c| c.number == issue_number)
             })
-            .map(|ec| alias_queue_key(&format!("{repo}#{}", ec.tracking_issue)))
+            .map(|ec| alias_queue_key(&format!("{repo}#{}", ec.tracking_issue), &self.drive_queue_alias_repos()))
             .unwrap_or_default()
     }
 
@@ -1706,7 +1737,11 @@ impl CoordApp {
         // with the remainder so every rect computed below already accounts
         // for it.
         let readout_lines =
-            concurrency_readout_lines(self.data.concurrency.as_ref(), self.queue_concurrency_detail_open);
+            concurrency_readout_lines(
+                self.data.concurrency.as_ref(),
+                self.queue_concurrency_detail_open,
+                &self.drive_queue_alias_repos(),
+            );
         let readout_rect = Self::queue_concurrency_readout_rect(rect, lh, readout_lines.len());
         self.render_concurrency_readout(backend, readout_rect, &readout_lines);
         let rect = Self::queue_rect_below_concurrency_readout(rect, readout_rect);
@@ -2584,21 +2619,69 @@ pub(crate) struct QueueRow {
 /// identical; an em dash says "there is nothing here" out loud.
 pub(crate) const QUEUE_EMPTY_CELL: &str = "—";
 
-/// #2042: short alias for a repo name, used ONLY in the Queue grid's `Issue`
-/// and `After` cells — the full name repeats on every row there and crowds
-/// out `Reason`, the column that actually explains a stuck entry. Rule:
-/// split on `-`, take each word's first character, uppercase, concatenate.
-/// `claude-coordinator` → `CC`, `coord-portal` → `CP`, `vimcode` → `V`.
+/// #2042: short alias for a repo name, used in the Queue grid's `Issue` and
+/// `After` cells and the per-repo ceiling summary — the full name repeats on
+/// every row there and crowds out `Reason`, the column that actually
+/// explains a stuck entry. Base rule: split on `-`, take each word's first
+/// character, uppercase, concatenate. `claude-coordinator` → `CC`,
+/// `coord-portal` → `CP`, `vimcode` → `V`.
 ///
 /// A repeated or trailing `-` yields empty words, which `filter_map` simply
 /// drops — no panic, no empty-letter placeholder.
 ///
-/// **Known scope limitation, not a bug to fix here:** this has no collision
-/// handling. Two repo names that start the same way (`coord-portal` and a
-/// hypothetical future `coord-proxy`) would both alias to `CP`. There is no
-/// collision in the current fleet (`CC`, `CP`, `V`, `Q`), so this function
-/// does not disambiguate — see #2042.
-pub(crate) fn repo_alias(repo_name: &str) -> String {
+/// An `owner/name` slug is reduced to `name` before aliasing — the Pipeline
+/// strip's tab keys and queue `after` specs can both carry one, and aliasing
+/// the slug whole would smuggle the owner's initials in.
+///
+/// #130: collision-aware against `all_repos` (every other configured repo).
+/// When `repo_name`'s base alias above is unique among `all_repos`, that
+/// base is returned unchanged — existing aliases never move. When two or
+/// more repos collide on it (the fleet's four `quadra*` repos all base to
+/// `Q`), each one extends its base with the first character where its full
+/// name diverges from the others in the SAME colliding group, uppercased:
+/// `quadraui` → `QU`, `quadracalc` → `QC`, `quadrafiles` → `QF`,
+/// `quadrapost` → `QP`. If one extra character still leaves two names tied
+/// (two colliding repos share a longer common prefix than the group as a
+/// whole), the whole group extends by another character, repeating until
+/// every member is unique — the longest shared prefix in the group is the
+/// floor every member's extension grows from together, so no repo in a
+/// group is ever handed a shorter, prefix-colliding extension than a
+/// sibling needs.
+pub(crate) fn repo_alias(repo_name: &str, all_repos: &[String]) -> String {
+    let name = strip_owner_slug(repo_name);
+    let initials = repo_initials(name);
+
+    let mut bucket: Vec<String> = all_repos
+        .iter()
+        .map(|r| strip_owner_slug(r).to_string())
+        .filter(|r| repo_initials(r) == initials)
+        .collect();
+    if !bucket.iter().any(|r| r.eq_ignore_ascii_case(name)) {
+        bucket.push(name.to_string());
+    }
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    bucket.retain(|r| seen.insert(r.to_lowercase()));
+
+    if bucket.len() <= 1 {
+        return initials;
+    }
+
+    let suffix = repo_alias_disambiguating_suffix(name, &bucket);
+    format!("{initials}{suffix}")
+}
+
+/// An `owner/name` GitHub slug reduced to its bare `name` half — `name`
+/// unchanged when there is no `/` at all. Shared by [`repo_alias`] so a
+/// Pipeline-style slug and the matching bare local name in `all_repos`
+/// always land in the same collision bucket.
+fn strip_owner_slug(repo: &str) -> &str {
+    repo.rsplit('/').next().unwrap_or(repo)
+}
+
+/// [`repo_alias`]'s collision-UNAWARE base: each `-`-separated word's first
+/// character, uppercased, concatenated. Also the key collision buckets are
+/// grouped by.
+fn repo_initials(repo_name: &str) -> String {
     repo_name
         .split('-')
         .filter_map(|word| word.chars().next())
@@ -2606,13 +2689,66 @@ pub(crate) fn repo_alias(repo_name: &str) -> String {
         .collect()
 }
 
+/// The length of the longest prefix every one of `names` shares, in chars.
+/// `0` for an empty slice.
+fn longest_common_prefix_len(names: &[Vec<char>]) -> usize {
+    let Some(first) = names.first() else {
+        return 0;
+    };
+    let min_len = names.iter().map(|n| n.len()).min().unwrap_or(0);
+    let mut i = 0;
+    while i < min_len && names.iter().all(|n| n[i] == first[i]) {
+        i += 1;
+    }
+    i
+}
+
+/// #130: the extension [`repo_alias`] appends to its base initials for
+/// `name`, given the full (owner-stripped, lowercase-compared) set of
+/// repos it collides with on those initials — `bucket` includes `name`
+/// itself. Grows the shared window one character at a time, starting right
+/// after the group's longest common prefix, until every member's window
+/// substring is pairwise distinct; that window, uppercased, is `name`'s
+/// extension. See [`repo_alias`]'s doc comment for the worked example.
+fn repo_alias_disambiguating_suffix(name: &str, bucket: &[String]) -> String {
+    let bucket_chars: Vec<Vec<char>> = bucket.iter().map(|r| r.to_lowercase().chars().collect()).collect();
+    let start = longest_common_prefix_len(&bucket_chars);
+    let name_chars: Vec<char> = name.to_lowercase().chars().collect();
+    let max_len = bucket_chars.iter().map(|c| c.len()).max().unwrap_or(start);
+
+    let mut len = 1;
+    loop {
+        let keys: Vec<String> = bucket_chars
+            .iter()
+            .map(|c| {
+                let end = (start + len).min(c.len());
+                c[start..end].iter().collect()
+            })
+            .collect();
+        let mut uniq = keys.clone();
+        uniq.sort();
+        uniq.dedup();
+        // `exhausted`: every member of the bucket has been fully consumed
+        // and they are STILL not all distinct — two configured repos share
+        // an exact (case-insensitive) name. Return whatever extension this
+        // gives rather than loop forever; a real duplicate repo name is a
+        // configuration error this function cannot resolve.
+        let exhausted = start + len >= max_len;
+        if uniq.len() == keys.len() || exhausted {
+            let end = (start + len).min(name_chars.len());
+            return name_chars[start..end].iter().collect::<String>().to_uppercase();
+        }
+        len += 1;
+    }
+}
+
 /// Render a `"repo#N"` queue key (`BoardDriveQueueEntry::key()`, or one of
 /// `after`'s entries — same format) with the repo replaced by its
 /// [`repo_alias`]. The one place both the `Issue` and `After` cells go
 /// through, so the derivation isn't inlined twice (#2042).
-pub(crate) fn alias_queue_key(key: &str) -> String {
+pub(crate) fn alias_queue_key(key: &str, all_repos: &[String]) -> String {
     match key.split_once('#') {
-        Some((repo, rest)) => format!("{}#{}", repo_alias(repo), rest),
+        Some((repo, rest)) => format!("{}#{}", repo_alias(repo, all_repos), rest),
         None => key.to_string(),
     }
 }
@@ -2864,7 +3000,10 @@ pub(crate) fn concurrency_is_at_capacity(c: &BoardConcurrency) -> bool {
 /// `None` — the #2133-style "unknown" treatment, never a guessed number or
 /// a `0/0` — when the daemon predates #3428 and never sent a `concurrency`
 /// block at all.
-pub(crate) fn concurrency_readout_text(concurrency: Option<&BoardConcurrency>) -> String {
+pub(crate) fn concurrency_readout_text(
+    concurrency: Option<&BoardConcurrency>,
+    all_repos: &[String],
+) -> String {
     let Some(c) = concurrency else {
         return "concurrency ceilings: unknown — daemon predates effective-ceiling reporting (#3428)"
             .to_string();
@@ -2880,7 +3019,12 @@ pub(crate) fn concurrency_readout_text(concurrency: Option<&BoardConcurrency>) -
             .map(|b| b.value)
             .unwrap_or(c.max_parallel_per_repo.value);
         let repo_occ = c.repo_occupied.as_ref().and_then(|m| m.get(repo)).copied();
-        out.push_str(&format!(" · {} {}/{}", repo_alias(repo), occ_text(repo_occ), ceiling));
+        out.push_str(&format!(
+            " · {} {}/{}",
+            repo_alias(repo, all_repos),
+            occ_text(repo_occ),
+            ceiling
+        ));
     }
     // #2096/#2133: a numberless `occupied` says WHY, right on the summary
     // line itself — `occupancy_state` is `coord.drive_sessions_snapshot.
@@ -2910,8 +3054,9 @@ pub(crate) fn concurrency_readout_text(concurrency: Option<&BoardConcurrency>) -
 pub(crate) fn concurrency_readout_lines(
     concurrency: Option<&BoardConcurrency>,
     detail_open: bool,
+    all_repos: &[String],
 ) -> Vec<String> {
-    let mut summary = concurrency_readout_text(concurrency);
+    let mut summary = concurrency_readout_text(concurrency, all_repos);
     if concurrency.is_some_and(concurrency_is_at_capacity) {
         summary.push_str(" — AT CAPACITY");
     }
@@ -2940,7 +3085,7 @@ pub(crate) fn concurrency_readout_lines(
     repos.sort();
     for repo in repos {
         if let Some(ceiling) = c.repo_overrides.get(repo) {
-            push_ceiling(&format!("{} override", repo_alias(repo)), ceiling);
+            push_ceiling(&format!("{} override", repo_alias(repo, all_repos)), ceiling);
         }
     }
     // #2096: the wall-clock moment behind `occupied`/`repo_occupied` — lets
@@ -4952,14 +5097,14 @@ mod tests {
         );
         c.repo_occupied.as_mut().unwrap().insert("claude-coordinator".to_string(), 2);
         assert_eq!(
-            concurrency_readout_text(Some(&c)),
+            concurrency_readout_text(Some(&c), &[]),
             "global 4/4 · CC 2/2"
         );
     }
 
     #[test]
     fn concurrency_readout_text_unknown_treatment_when_daemon_predates_3428() {
-        let text = concurrency_readout_text(None);
+        let text = concurrency_readout_text(None, &[]);
         assert!(
             text.contains("unknown"),
             "an absent `concurrency` block must render the #2133-style \
@@ -4973,7 +5118,7 @@ mod tests {
         let mut c = concurrency_at_cap();
         c.occupied = None;
         c.occupancy_state = "stale".to_string();
-        let text = concurrency_readout_text(Some(&c));
+        let text = concurrency_readout_text(Some(&c), &[]);
         assert!(
             text.contains("global ?/4") && text.contains("stale"),
             "an unobserved/stale occupancy reading must say so instead of \
@@ -5001,7 +5146,7 @@ mod tests {
 
     #[test]
     fn concurrency_readout_lines_appends_at_capacity_marker_only_when_full() {
-        let at_cap = concurrency_readout_lines(Some(&concurrency_at_cap()), false);
+        let at_cap = concurrency_readout_lines(Some(&concurrency_at_cap()), false, &[]);
         assert_eq!(at_cap.len(), 1);
         assert!(
             at_cap[0].ends_with("— AT CAPACITY"),
@@ -5010,7 +5155,7 @@ mod tests {
 
         let mut below = concurrency_at_cap();
         below.occupied = Some(1);
-        let below_lines = concurrency_readout_lines(Some(&below), false);
+        let below_lines = concurrency_readout_lines(Some(&below), false, &[]);
         assert!(
             !below_lines[0].contains("AT CAPACITY"),
             "a below-cap fixture must NOT render the marker:\n{below_lines:?}"
@@ -5025,10 +5170,10 @@ mod tests {
             source_kind: "coordinator_yml_pipeline".to_string(),
             value: 8,
         }]);
-        let closed = concurrency_readout_lines(Some(&c), false);
+        let closed = concurrency_readout_lines(Some(&c), false, &[]);
         assert_eq!(closed.len(), 1, "provenance must stay hidden by default:\n{closed:?}");
 
-        let open = concurrency_readout_lines(Some(&c), true);
+        let open = concurrency_readout_lines(Some(&c), true, &[]);
         let joined = open.join("\n");
         assert!(
             joined.contains("systemd ExecStart --max-parallel 4") && joined.contains("systemd_flag"),

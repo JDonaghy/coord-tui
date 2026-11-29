@@ -1611,6 +1611,7 @@ pub(crate) fn doc_tab_label(
     show_repo: bool,
     is_preview: bool,
     max_cols: usize,
+    all_repos: &[String],
 ) -> String {
     let base = truncate_with_ellipsis(&format!("#{number} {title}"), max_cols);
     let mut inner = String::new();
@@ -1623,8 +1624,13 @@ pub(crate) fn doc_tab_label(
         // name (`coord-web`) — strip any `owner/` prefix before aliasing so
         // both land on the same two-letter alias the Queue grid uses
         // (`coord-web` → `CW`), joined directly to `#N` with no space.
+        //
+        // #130: `all_repos` must be the SAME configured-repo set every doc
+        // tab strip and picker pass here — `repo_alias`'s collision
+        // disambiguation is only consistent across one screen when every
+        // call site feeds it the same set.
         let basename = repo.rsplit('/').next().unwrap_or(repo);
-        inner.push_str(&repo_alias(basename));
+        inner.push_str(&repo_alias(basename, all_repos));
     }
     inner.push_str(&base);
     // §2d's pinned `"… ×"` gap — see the doc comment above for why this one
@@ -1812,7 +1818,11 @@ pub(crate) fn filter_doc_tab_picker_rows(
 /// way the strip does." Mirrors [`doc_tab_label`]'s `∘ ` preview marker and
 /// `[...]` active brackets rather than re-deriving a second presentation
 /// for the same two facts.
-pub(crate) fn doc_tab_picker_items(rows: &[DocTabPickerRow], show_repo: bool) -> Vec<PaletteItem> {
+pub(crate) fn doc_tab_picker_items(
+    rows: &[DocTabPickerRow],
+    show_repo: bool,
+    all_repos: &[String],
+) -> Vec<PaletteItem> {
     rows.iter()
         .map(|row| {
             let mut inner = String::new();
@@ -1821,7 +1831,7 @@ pub(crate) fn doc_tab_picker_items(rows: &[DocTabPickerRow], show_repo: bool) ->
             }
             if show_repo {
                 let basename = row.repo.rsplit('/').next().unwrap_or(&row.repo);
-                inner.push_str(&repo_alias(basename));
+                inner.push_str(&repo_alias(basename, all_repos));
             }
             inner.push_str(&format!("#{} {}", row.number, row.title));
             let text = if row.is_active {
@@ -2251,6 +2261,7 @@ mod tests {
             false,
             false,
             DOC_TAB_LABEL_COLS,
+            &[],
         );
         let title_x = label
             .chars()
@@ -2456,7 +2467,7 @@ mod tests {
     #[test]
     fn pinned_inactive_label_matches_the_mock() {
         assert_eq!(
-            doc_tab_label("claude-coordinator", 101, "Fix login race timeout", false, false, DOC_TAB_LABEL_COLS),
+            doc_tab_label("claude-coordinator", 101, "Fix login race timeout", false, false, DOC_TAB_LABEL_COLS, &[]),
             "#101 Fix login race… "
         );
     }
@@ -2467,7 +2478,7 @@ mod tests {
     #[test]
     fn the_label_carries_no_active_framing() {
         assert_eq!(
-            doc_tab_label("claude-coordinator", 103, "Race condition in poller", false, false, DOC_TAB_LABEL_COLS),
+            doc_tab_label("claude-coordinator", 103, "Race condition in poller", false, false, DOC_TAB_LABEL_COLS, &[]),
             "#103 Race condition… "
         );
     }
@@ -2475,7 +2486,7 @@ mod tests {
     #[test]
     fn preview_label_carries_the_marker_outside_the_20_column_budget() {
         let label =
-            doc_tab_label("claude-coordinator", 102, "Auth token refresh bug", false, true, DOC_TAB_LABEL_COLS);
+            doc_tab_label("claude-coordinator", 102, "Auth token refresh bug", false, true, DOC_TAB_LABEL_COLS, &[]);
         assert_eq!(label, "∘ #102 Auth token ref… ");
     }
 
@@ -2483,7 +2494,7 @@ mod tests {
     fn multi_repo_labels_carry_the_repo_prefix() {
         // #2641: the prefix is the two-letter repo alias joined directly to
         // `#N`, not the full repo name with a separating space.
-        let label = doc_tab_label("quadraui", 597, "Preview tier", true, false, DOC_TAB_LABEL_COLS);
+        let label = doc_tab_label("quadraui", 597, "Preview tier", true, false, DOC_TAB_LABEL_COLS, &[]);
         assert!(
             label.starts_with("Q#597 Preview tier"),
             "got {label:?}"
@@ -2502,12 +2513,26 @@ mod tests {
             true,
             false,
             DOC_TAB_LABEL_COLS,
+            &[],
         );
         assert!(label.starts_with("CW#26 Fix the thing"), "got {label:?}");
         assert!(
             !label.contains("JDonaghy") && !label.contains("coord-web"),
             "got {label:?}"
         );
+    }
+
+    /// #130: when the fixture's `all_repos` set actually collides (two
+    /// `quadra*` repos open at once), the label must carry the DISAMBIGUATED
+    /// alias, not the bare `Q` the single-repo test above pins.
+    #[test]
+    fn multi_repo_label_disambiguates_when_all_repos_collides() {
+        let all_repos: Vec<String> = ["quadraui", "quadracalc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let label = doc_tab_label("quadraui", 597, "Preview tier", true, false, DOC_TAB_LABEL_COLS, &all_repos);
+        assert!(label.starts_with("QU#597 Preview tier"), "got {label:?}");
     }
 
     /// #7: the property that replaces the old
@@ -2520,7 +2545,7 @@ mod tests {
         for preview in [false, true] {
             for show_repo in [false, true] {
                 let label =
-                    doc_tab_label("r", 1, "t", show_repo, preview, DOC_TAB_LABEL_COLS);
+                    doc_tab_label("r", 1, "t", show_repo, preview, DOC_TAB_LABEL_COLS, &[]);
                 for banned in ['×', '[', ']'] {
                     assert!(
                         !label.contains(banned),

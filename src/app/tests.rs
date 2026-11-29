@@ -60725,22 +60725,104 @@ Milestone tracking issue.
     // ── #2042: Queue grid Issue/After cells render a short repo alias ─────
 
     /// The alias helper itself: split on `-`, first letter of each word,
-    /// uppercase, concatenate — checked against the fleet the issue names,
-    /// plus a repeated/trailing `-` (must not panic; the empty words those
-    /// produce must simply drop out rather than contributing a stray letter).
+    /// uppercase, concatenate — checked against a NON-colliding fleet, plus
+    /// a repeated/trailing `-` (must not panic; the empty words those
+    /// produce must simply drop out rather than contributing a stray
+    /// letter). `all_repos` deliberately omits every name tested here except
+    /// itself, so this pins the no-collision case: #130 must leave an
+    /// already-unique alias byte-identical.
     #[test]
     fn repo_alias_matches_the_fleet_and_survives_ugly_input() {
-        assert_eq!(repo_alias("claude-coordinator"), "CC");
-        assert_eq!(repo_alias("coord-portal"), "CP");
-        assert_eq!(repo_alias("vimcode"), "V");
-        assert_eq!(repo_alias("quadraui"), "Q");
+        assert_eq!(repo_alias("claude-coordinator", &[]), "CC");
+        assert_eq!(repo_alias("coord-portal", &[]), "CP");
+        assert_eq!(repo_alias("vimcode", &[]), "V");
+        assert_eq!(repo_alias("quadraui", &[]), "Q");
         assert_eq!(
-            repo_alias("coord--proxy-"),
+            repo_alias("coord--proxy-", &[]),
             "CP",
             "a repeated/trailing `-` produces empty words that must be \
              skipped, not panic or contribute a stray letter"
         );
-        assert_eq!(repo_alias(""), "");
+        assert_eq!(repo_alias("", &[]), "");
+    }
+
+    /// #130: the non-colliding fleet, all passed together as `all_repos`,
+    /// must render exactly as before — no alias moves just because other
+    /// repos are now in scope, as long as none of them actually collides.
+    #[test]
+    fn repo_alias_non_colliding_fleet_is_unchanged() {
+        let fleet: Vec<String> = ["claude-coordinator", "coord-portal", "vimcode"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_alias("claude-coordinator", &fleet), "CC");
+        assert_eq!(repo_alias("coord-portal", &fleet), "CP");
+        assert_eq!(repo_alias("vimcode", &fleet), "V");
+    }
+
+    /// #130's headline case: four `quadra*` repos all base-alias to `Q` —
+    /// each must extend with the first character where its name diverges
+    /// from the others in the group.
+    #[test]
+    fn repo_alias_resolves_the_four_way_quadra_collision() {
+        let fleet: Vec<String> = ["quadraui", "quadracalc", "quadrafiles", "quadrapost"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_alias("quadraui", &fleet), "QU");
+        assert_eq!(repo_alias("quadracalc", &fleet), "QC");
+        assert_eq!(repo_alias("quadrafiles", &fleet), "QF");
+        assert_eq!(repo_alias("quadrapost", &fleet), "QP");
+    }
+
+    /// #130: a three-way collision resolves the same way — not special-cased
+    /// to exactly four.
+    #[test]
+    fn repo_alias_resolves_a_three_way_collision() {
+        let fleet: Vec<String> = ["quadraui", "quadracalc", "quadrafiles"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_alias("quadraui", &fleet), "QU");
+        assert_eq!(repo_alias("quadracalc", &fleet), "QC");
+        assert_eq!(repo_alias("quadrafiles", &fleet), "QF");
+    }
+
+    /// #130: a collision where the first divergent character still ties for
+    /// two members must extend by another character for the whole group —
+    /// "extend one character at a time until it's unique" is not a one-shot
+    /// rule.
+    #[test]
+    fn repo_alias_extends_further_when_one_character_is_still_ambiguous() {
+        // All three base-alias to `A`. "abcone" and "abctwo" still tie after
+        // one extra character ("c"), so the whole group must grow to two
+        // extra characters before every member is distinct.
+        let fleet: Vec<String> = ["abcone", "abdone", "abctwo"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let abcone = repo_alias("abcone", &fleet);
+        let abdone = repo_alias("abdone", &fleet);
+        let abctwo = repo_alias("abctwo", &fleet);
+        assert_ne!(abcone, abdone);
+        assert_ne!(abcone, abctwo);
+        assert_ne!(abdone, abctwo);
+        for alias in [&abcone, &abdone, &abctwo] {
+            assert!(alias.starts_with('A'), "got {alias:?}");
+        }
+    }
+
+    /// #130: an `owner/name` GitHub slug is reduced to `name` before
+    /// aliasing AND before collision detection — a slug in `all_repos`
+    /// still collides with its bare counterpart.
+    #[test]
+    fn repo_alias_strips_an_owner_slug_before_aliasing() {
+        let fleet: Vec<String> = ["quadraui", "quadracalc"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(repo_alias("JDonaghy/quadraui", &fleet), "QU");
+        assert_eq!(repo_alias("quadracalc", &fleet), "QC");
     }
 
     /// #2042 acceptance 1: a queued `claude-coordinator` row renders the
@@ -60793,6 +60875,52 @@ Milestone tracking issue.
             screen.contains("CC#1834, CC#1241"),
             "#2042: the After cell must render every pre-req aliased and \
              comma-separated:\n{screen}"
+        );
+    }
+
+    /// #130: two `quadra*` repos in the same queue must render DISTINCT
+    /// aliases (`QC`/`QP`, not both `Q`) — the reported collision — and the
+    /// `After` cell naming the other row must agree with that row's own
+    /// `Issue` cell, character for character.
+    #[test]
+    fn tuidriver_queue_disambiguates_colliding_quadra_repo_aliases() {
+        let driver = queue_driver(
+            r#"[
+                {"repo_name": "quadracalc", "issue_number": 63,
+                 "position": 0, "state": "waiting"},
+                {"repo_name": "quadrapost", "issue_number": 2,
+                 "position": 1, "state": "waiting",
+                 "after_json": ["quadracalc#63"]}
+            ]"#,
+            200,
+            30,
+        );
+        let screen = driver.screen();
+        assert!(
+            screen.contains("QC#63"),
+            "#130: `quadracalc` must alias to `QC`, not the bare `Q` it \
+             collides on with `quadrapost`:\n{screen}"
+        );
+        assert!(
+            screen.contains("QP#2"),
+            "#130: `quadrapost` must alias to `QP`:\n{screen}"
+        );
+        assert!(
+            !screen.contains("Q#63") && !screen.contains("Q#2 "),
+            "#130: neither colliding repo may fall back to the bare `Q` \
+             alias:\n{screen}"
+        );
+        // Every `QC#63` on screen is either the `quadracalc#63` row's own
+        // `Issue` cell or the `quadrapost#2` row's `After` cell naming it —
+        // `screen.contains` above already proves at least one such string
+        // renders; counting both occurrences proves they AGREE rather than
+        // one of the two silently rendering something else.
+        assert_eq!(
+            screen.matches("QC#63").count(),
+            2,
+            "#130: the `Issue` cell on `quadracalc#63`'s own row and the \
+             `After` cell on `quadrapost#2`'s row naming it must render \
+             the SAME alias string:\n{screen}"
         );
     }
 

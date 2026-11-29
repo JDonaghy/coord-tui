@@ -394,6 +394,18 @@ pub struct Assignment {
     #[allow(dead_code)]
     #[serde(default)]
     pub(crate) review_scoped_work_id: Option<String>,
+    /// Wire field from `coord.board_schema` (#1941) — no TUI consumer yet.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) mode: Option<String>,
+    /// Wire field from `coord.board_schema` (#1941) — no TUI consumer yet.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) mode_degraded_reason: Option<String>,
+    /// Wire field from `coord.board_schema` (#1941) — no TUI consumer yet.
+    #[allow(dead_code)]
+    #[serde(default)]
+    pub(crate) phases_json: Option<Vec<serde_json::Value>>,
     /// #1337: true when the daemon bounded `review_findings` on the /board
     /// wire (the collection carries a preview; the full body lives on
     /// `GET /assignment/{id}`).  Absent (→ false) on pre-#1337 daemons and

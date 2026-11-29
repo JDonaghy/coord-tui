@@ -1452,6 +1452,9 @@ mod pure_tests {
             premise_rechecked_reason: None,
             test_confirmation: None,
             review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         }
     }
 

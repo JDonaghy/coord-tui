@@ -8,6 +8,47 @@ use super::*;
 // ─── Selected-item action bar (#270) ─────────────────────────────────────────
 
 impl CoordApp {
+    /// [`drive_sidebar`] for the Board sidebar.
+    pub(crate) fn drive_board_sidebar(
+        &mut self,
+        event: &UiEvent,
+        backend: &dyn Backend,
+        rect: Rect,
+    ) -> Handled<Vec<SidebarAction>> {
+        drive_sidebar(
+            &mut self.board_sidebar,
+            self.board_sidebar_state.get_mut(),
+            event,
+            backend,
+            rect,
+        )
+    }
+
+    /// Whether the Pipeline sidebar row at `path` in `section` is a branch
+    /// (it has an expand chevron).
+    pub(crate) fn pipeline_row_is_branch(&self, section: usize, path: &TreePath) -> bool {
+        self.pipeline_sidebar
+            .tree(section)
+            .and_then(|t| t.rows.iter().find(|r| &r.path == path))
+            .is_some_and(|r| r.is_expanded.is_some())
+    }
+
+    /// [`drive_sidebar`] for the Pipeline sidebar.
+    pub(crate) fn drive_pipeline_sidebar(
+        &mut self,
+        event: &UiEvent,
+        backend: &dyn Backend,
+        rect: Rect,
+    ) -> Handled<Vec<SidebarAction>> {
+        drive_sidebar(
+            &mut self.pipeline_sidebar,
+            self.pipeline_sidebar_state.get_mut(),
+            event,
+            backend,
+            rect,
+        )
+    }
+
     /// #272: build the `SidebarPanel` for the Board / Pipeline sidebar.
     ///
     /// Always emits a header toolbar — even when no row-specific verbs
@@ -27,6 +68,7 @@ impl CoordApp {
         // from GitHub on demand without needing a terminal ('S' does the same).
         if self.active_view == SidebarView::Board {
             buttons.push(ToolbarButton::Action {
+                spec: None,
                 id: WidgetId::new("sidebar-action:sync-issues"),
                 label: "Sync".to_string(),
                 // #80: stays a bare literal rather than routing through
@@ -50,6 +92,7 @@ impl CoordApp {
         // wired to the same `open_new_terminal_picker` entry point as `n`.
         if self.active_view == SidebarView::Terminal {
             buttons.push(ToolbarButton::Action {
+                spec: None,
                 id: WidgetId::new("sidebar-action:new-terminal"),
                 label: "New terminal".to_string(),
                 // #80: same reasoning as "sync-issues" above — no reviewed
@@ -144,9 +187,9 @@ impl CoordApp {
     /// shape as `hit_test_panel_toolbar`.
     ///
     /// `backend` is the *live* backend, taken read-only: the layout comes
-    /// from [`Backend::sidebar_panel_layout`], the paint-free twin of the
-    /// `draw_sidebar_panel` the render path calls on the same rect and the
-    /// same `SidebarPanel` (#6).  It must not be re-derived here — a
+    /// from `DrawsPrimitives::layout_primitive`, the paint-free twin of the
+    /// `draw_dyn` the render path calls on the same rect and the same
+    /// `SidebarPanel` (#6).  It must not be re-derived here — a
     /// hand-rolled measurer is TUI cells, and GTK paints Pango pixels.
     pub(crate) fn hit_test_sidebar_action_bar(
         &mut self,
@@ -160,7 +203,7 @@ impl CoordApp {
         // means the click landed below the toolbar slot (tree
         // territory) and the caller should forward to the tree.
         let panel = self.build_sidebar_action_panel(lh);
-        let layout = backend.sidebar_panel_layout(sidebar_b, &panel);
+        let layout = backend.layout_primitive(sidebar_b, &panel);
         let content_rect = layout.content_bounds;
         match layout.hit_test(pos.x, pos.y) {
             SidebarPanelHit::ToolbarButton(id) => {
@@ -197,7 +240,7 @@ impl CoordApp {
     ///
     /// #6: stays a hardcoded multiple of `lh` deliberately — the backend
     /// seam has no height to prefer over it.  `SidebarPanel.toolbar_height`
-    /// is an *input* to `Backend::{draw,}sidebar_panel_layout`, and the
+    /// is an *input* to the `SidebarPanel` layout, and the
     /// `toolbar_bounds` those hand back is just this value clamped to the
     /// panel.  Both backends express it in their own native unit because
     /// `lh` is `Backend::line_height()` (1.0 cell TUI, N px GTK), so the
@@ -252,7 +295,7 @@ impl CoordApp {
             || self.pending_kill_session.is_some()
             // #1124: Plans `?` help overlay / `/` command palette — both
             // own ALL input while open (see `events.rs`'s dispatch block).
-            || self.help_overlay.is_open()
+            || self.help_overlay.open
             || self.command_palette.is_some()
             // #1631: the fleet-health detail overlay owns ALL input while open.
             || self.fleet_health_overlay_open
@@ -415,8 +458,8 @@ impl CoordApp {
     /// reason as [`Self::hit_test_sidebar_action_bar`] (#6): button widths
     /// are measured in the backend's own native unit — ratatui cells under
     /// TUI, Pango-measured pixels under GTK — so the only correct source
-    /// for them is [`Backend::sidebar_panel_layout`], the paint-free twin
-    /// of the `draw_sidebar_panel` `render.rs` calls on the same
+    /// for them is `DrawsPrimitives::layout_primitive`, the paint-free twin
+    /// of the `draw_dyn` `render.rs` calls on the same
     /// `main_content_bounds` with the same `SidebarPanel`.
     pub(crate) fn hit_test_panel_toolbar(
         &mut self,
@@ -435,7 +478,7 @@ impl CoordApp {
             toolbar: Some(toolbar),
             toolbar_height: Some(self.toolbar_height(lh)),
         };
-        let layout = backend.sidebar_panel_layout(main_b, &panel);
+        let layout = backend.layout_primitive(main_b, &panel);
         let content_rect = layout.content_bounds;
         match layout.hit_test(pos.x, pos.y) {
             SidebarPanelHit::ToolbarButton(id) => {
@@ -645,8 +688,8 @@ impl CoordApp {
 // quadraui's `pub(crate) tui::toolbar::tui_item_width`, used unconditionally
 // by every toolbar hit-test.  Under GTK it measured Pango-painted buttons in
 // ratatui cells, so clicks landed on the wrong button or on nothing at all.
-// Deleted: hit-tests now go through `Backend::sidebar_panel_layout`, the
-// backend's own paint-free measurer.  Do not reintroduce a local one — see
+// Deleted: hit-tests now go through `layout_primitive` on the
+// `SidebarPanel`, the backend's own paint-free measurer.  Do not reintroduce a local one — see
 // quadraui's `docs/CONSUMER_PATTERNS.md` and quadraui#478.
 
 /// Helper that builds one `ToolbarButton::Action` for the panel toolbar.
@@ -661,6 +704,7 @@ impl CoordApp {
 /// only ever reaches the button via that seam.
 pub(crate) fn toolbar_button(verb: &str, label: &str, enabled: bool) -> ToolbarButton {
     ToolbarButton::Action {
+        spec: None,
         id: WidgetId::new(format!("toolbar:{}", verb)),
         // Strip the surrounding spaces — the primitive adds its own
         // padding via `[ ... ]` framing in the TUI rasteriser.
@@ -745,4 +789,123 @@ pub(crate) fn icon_for_action(action_id: &str) -> Option<Icon> {
         _ => return None,
     };
     Some(Icon::new(glyph, fallback))
+}
+
+/// Widget id of the Board view's sidebar.
+pub(crate) const BOARD_SIDEBAR_ID: &str = "board-sidebar";
+/// Widget id of the Pipeline view's sidebar.
+pub(crate) const PIPELINE_SIDEBAR_ID: &str = "pipeline-sidebar";
+
+/// A Board/Pipeline-style sidebar with one section per `defs` entry: keys
+/// move the selection (`NavigationMode::Selection`, with `j`/`k` aliasing
+/// Down/Up in every tree section), and a header click collapses its section.
+pub(crate) fn selection_sidebar(id: &str, defs: &[SidebarSectionDef]) -> Sidebar {
+    let mut sidebar = Sidebar::from_defs(id, defs);
+    sidebar.navigation_mode = NavigationMode::Selection;
+    sidebar.allow_collapse = true;
+    for section in &mut sidebar.sections {
+        if let Some(tree) = section.tree_mut() {
+            tree.style.vim_keys = true;
+        }
+    }
+    sidebar
+}
+
+/// Drive `sidebar` with one raw event, laid out at `rect` the way `backend`
+/// paints it, and store every change it reports onto the sidebar
+/// (`Sidebar::apply`). The reports come back for the app's own reactions —
+/// opening a document tab, toggling a milestone — in the order the event
+/// produced them.
+pub(crate) fn drive_sidebar(
+    sidebar: &mut Sidebar,
+    state: &mut SidebarState,
+    event: &UiEvent,
+    backend: &dyn Backend,
+    rect: Rect,
+) -> Handled<Vec<SidebarAction>> {
+    let handled = sidebar.handle_event(state, event, backend, rect);
+    if let Handled::Event(actions) = &handled {
+        for action in actions {
+            sidebar.apply(action);
+        }
+    }
+    handled
+}
+
+/// Paint `sidebar` at `rect` with its interaction state lent to the widget,
+/// with no row hovered or pressed, and return the layout the paint used.
+pub(crate) fn draw_sidebar(
+    backend: &mut dyn Backend,
+    rect: Rect,
+    sidebar: &Sidebar,
+    state: &std::cell::RefCell<SidebarState>,
+) -> SidebarLayout {
+    let (lent, layout) = quadraui::lend_widget_state(sidebar.id, state.take(), || {
+        draw_unhovered(backend, rect, sidebar)
+    });
+    state.replace(lent);
+    layout
+}
+
+/// The height of one section header in `layout`, in the backend's own unit.
+pub(crate) fn sidebar_header_size(layout: &SidebarLayout) -> f32 {
+    layout
+        .msv
+        .chrome
+        .sections
+        .first()
+        .map_or(0.0, |s| s.header_bounds.height)
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use super::*;
+
+    fn defs() -> Vec<SidebarSectionDef> {
+        vec![SidebarSectionDef::new("repo:a", "a")]
+    }
+
+    fn row(i: u16) -> TreeRow {
+        TreeRow {
+            path: vec![i],
+            indent: 0,
+            icon: None,
+            text: StyledText::plain(format!("row {i}")),
+            badge: None,
+            is_expanded: None,
+            decoration: Decoration::Normal,
+            edit: None,
+        }
+    }
+
+    /// `j` moves a sidebar tree's selection the way Down does, and the move
+    /// lands on the descriptor `drive_sidebar` stores it on.
+    #[test]
+    fn j_moves_the_selection_and_is_stored() {
+        let backend = quadraui::tui::TuiBackend::new();
+        let mut sidebar = selection_sidebar(BOARD_SIDEBAR_ID, &defs());
+        sidebar.set_rows(0, (0..3).map(row).collect());
+        sidebar.active_section = Some(0);
+        if let Some(t) = sidebar.tree_mut(0) {
+            t.selected_path = Some(vec![0]);
+        }
+        let mut state = SidebarState::default();
+        let event = UiEvent::KeyPressed {
+            key: Key::Char('j'),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+        let handled = drive_sidebar(
+            &mut sidebar,
+            &mut state,
+            &event,
+            &backend,
+            Rect::new(0.0, 0.0, 30.0, 20.0),
+        );
+        assert!(!matches!(handled, Handled::Ignored));
+        assert_eq!(
+            sidebar.tree(0).and_then(|t| t.selected_path.clone()),
+            Some(vec![1])
+        );
+    }
 }

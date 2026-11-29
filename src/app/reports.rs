@@ -26,7 +26,7 @@
 //! Structurally modelled on `audit.rs` — the closest existing panel:
 //! server-sourced read-only data, a background fetch gated to only run while
 //! this panel is the active view (see `settings_ui.rs`'s poll loop), a simple
-//! `usize` selection index clamped on navigation, no `SidebarSystem` tree.
+//! `usize` selection index clamped on navigation, no `Sidebar` tree.
 //!
 //! **coord-tui's first `MultiSectionView`.** The reusable half of that wiring
 //! (cache-the-painted-layout, hit-test, descend into a `Form` body) lives in
@@ -335,6 +335,7 @@ impl CoordApp {
                 hint: StyledText::plain(""),
                 disabled: false,
                 validation: None,
+                ..form_field_defaults()
             });
         }
         // The Run button is a form field, not a header action, so it lands
@@ -347,6 +348,7 @@ impl CoordApp {
             hint: StyledText::plain(""),
             disabled: self.reports_running.is_some(),
             validation: None,
+            ..form_field_defaults()
         });
         let focused_field = focused.and_then(|i| fields.get(i)).map(|f| f.id.clone());
         Form {
@@ -355,6 +357,7 @@ impl CoordApp {
             focused_field,
             scroll_offset: 0,
             has_focus: focused.is_some(),
+            ..form_base(ControlWidth::ContentEnd)
         }
     }
 
@@ -522,13 +525,12 @@ impl CoordApp {
                 "  No reports available.  (empty catalogue)"
             };
             self.reports_layout.borrow_mut().clear();
-            backend.draw_list(rect, &plain_list("reports-empty", message, 0));
+            draw_list_view(backend, rect, &plain_list("reports-empty", message, 0));
             return;
         }
 
         let view = self.reports_view();
-        let layout = backend.msv_layout(rect, &view);
-        backend.draw_multi_section_view(rect, &view);
+        let layout = backend.draw_primitive(rect, &view).chrome;
         let forms: Vec<Option<FormLayout>> = view
             .sections
             .iter()
@@ -536,7 +538,9 @@ impl CoordApp {
             .map(|(i, section)| {
                 let body = layout.sections.get(i)?.body_bounds;
                 match (&section.body, section.collapsed) {
-                    (SectionBody::Form(form), false) => Some(backend.form_layout(body, form)),
+                    (SectionBody::Form(form), false) => {
+                        Some(backend.layout_primitive(body, form).layout)
+                    }
                     _ => None,
                 }
             })
@@ -996,6 +1000,9 @@ impl CoordApp {
             }],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -1233,6 +1240,8 @@ impl CoordApp {
             title: spec.title.clone(),
             chart: Box::new(Chart {
                 id: WidgetId::new("reports-chart"),
+                hovered_point: None,
+                crosshair_x: None,
                 kind,
                 // A legend is the only place a series name can appear in a
                 // terminal chart, so it is on whenever there is more than
@@ -1280,7 +1289,7 @@ impl CoordApp {
                 "  No reports available.  (the daemon's catalogue is empty)".to_string()
             };
             *self.reports_table_layout.borrow_mut() = None;
-            backend.draw_list(rect, &plain_list("reports-empty-main", &message, 0));
+            draw_list_view(backend, rect, &plain_list("reports-empty-main", &message, 0));
             return;
         }
         self.render_reports_result(backend, rect, lh);
@@ -1303,21 +1312,21 @@ impl CoordApp {
         // the old table on screen under a fresh failure is the exact
         // "stale result" the acceptance criteria rule out.
         if let Some(reason) = &self.reports_error {
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list("reports-error", &format!("  Report failed: {reason}"), 0),
             );
             return;
         }
         if let Some(id) = &self.reports_running {
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list("reports-running", &format!("  Running {id}…"), 0),
             );
             return;
         }
         let Some(result) = self.reports_result.as_ref() else {
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list(
                     "reports-noresult",
@@ -1392,7 +1401,7 @@ impl CoordApp {
                     // the table.
                     let title_h = if title.is_empty() { 0.0 } else { lh };
                     if title_h > 0.0 {
-                        backend.draw_list(
+                        draw_list_view(backend, 
                             Rect::new(rect.x, rect.y, rect.width, title_h),
                             &Self::reports_caption_list(
                                 "reports-chart-title",
@@ -1406,15 +1415,13 @@ impl CoordApp {
                     // a glance down does not already give. The returned
                     // `ChartLayout` is discarded for the same reason —
                     // nothing hit-tests it.
-                    backend.draw_chart(
+                    let _ = backend.draw_primitive(
                         Rect::new(rect.x, rect.y + title_h, rect.width, chart_h - title_h),
-                        chart,
-                        None,
-                        None,
+                        chart.as_ref(),
                     );
                 }
                 ChartPlan::Degrade(reason) if degrade_h > 0.0 => {
-                    backend.draw_list(
+                    draw_list_view(backend, 
                         Rect::new(rect.x, rect.y, rect.width, degrade_h),
                         &Self::reports_caption_list(
                             "reports-chart-degraded",
@@ -1432,7 +1439,7 @@ impl CoordApp {
             if result.rows.is_empty() {
                 // An empty table renders as a bare header row, which reads
                 // like a broken fetch. Say what actually happened instead.
-                backend.draw_list(
+                draw_list_view(backend, 
                     table_rect,
                     &plain_list(
                         "reports-no-activity",
@@ -1453,6 +1460,7 @@ impl CoordApp {
                     .reports_sort
                     .filter(|(col, _)| *col < result.columns.len());
                 let table = DataTable {
+                    bordered: false,
                     id: WidgetId::new("reports-result"),
                     columns: Self::reports_result_columns(result),
                     rows: Self::reports_result_rows(
@@ -1461,6 +1469,12 @@ impl CoordApp {
                     ),
                     selected_idx: None,
                     scroll_offset: self.reports_result_scroll,
+                    selection_mode: SelectionMode::Single,
+                    selected_indices: Vec::new(),
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
+                    glyphs: None,
                     // The ▲/▼ header indicator is drawn by the primitive
                     // itself — the app only says which column and which way.
                     sort,
@@ -1501,7 +1515,7 @@ impl CoordApp {
                 // the main panel's origin (the section stack is above it),
                 // so a bare `pos - main_b` would mis-hit-test by the stack's
                 // height.
-                let layout = backend.draw_data_table(table_rect, &table, None);
+                let layout = draw_data_table(backend, table_rect, &table);
                 *self.reports_table_layout.borrow_mut() = Some((table_rect, layout));
             }
         }
@@ -1511,7 +1525,7 @@ impl CoordApp {
                 .iter()
                 .map(|n| activity_item(&format!(" {n}"), Color::rgb(210, 200, 160)))
                 .collect();
-            backend.draw_list(
+            draw_list_view(backend, 
                 Rect::new(rect.x, rect.y + body_h, rect.width, notes_h),
                 &ListView {
                     id: WidgetId::new("reports-notes"),
@@ -1519,6 +1533,9 @@ impl CoordApp {
                     items,
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
                     has_focus: false,
                     bordered: true,
                     h_scroll: 0,
@@ -1699,7 +1716,7 @@ impl CoordApp {
             // Mirrors the generic table path's empty-window message — this
             // report takes the whole body rect itself, so it needs its own
             // copy rather than falling through to the table's.
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list(
                     "trend-empty",
@@ -1715,7 +1732,7 @@ impl CoordApp {
 
         let caption_h = lh;
         if rect.height < Self::TREND_CHART_MIN_PANEL_ROWS * lh {
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list(
                     "trend-too-short",
@@ -1755,7 +1772,7 @@ impl CoordApp {
             None => "per bucket".to_string(),
         };
 
-        backend.draw_list(
+        draw_list_view(backend, 
             top_caption,
             &Self::reports_caption_list(
                 "trend-throughput-title",
@@ -1764,6 +1781,8 @@ impl CoordApp {
         );
         let merged_chart = Chart {
             id: WidgetId::new("trend-chart-merged"),
+            hovered_point: None,
+            crosshair_x: None,
             kind: ChartKind::Bar,
             series: vec![Self::trend_merged_series(result)],
             // No x-axis legend on the top chart — one shared legend under
@@ -1780,9 +1799,9 @@ impl CoordApp {
         // No hover point/crosshair: same reasoning as the #2271 single
         // chart — this is a scan aid, nothing hit-tests the returned
         // layout.
-        backend.draw_chart(top_chart, &merged_chart, None, None);
+        let _ = backend.draw_primitive(top_chart, &merged_chart);
 
-        backend.draw_list(
+        draw_list_view(backend, 
             bottom_caption,
             &Self::reports_caption_list(
                 "trend-efficiency-title",
@@ -1803,6 +1822,8 @@ impl CoordApp {
             Some(series) => {
                 let cost_chart = Chart {
                     id: WidgetId::new("trend-chart-cost"),
+                    hovered_point: None,
+                    crosshair_x: None,
                     kind: ChartKind::Line,
                     series: vec![series],
                     x_label,
@@ -1814,10 +1835,10 @@ impl CoordApp {
                     x_ticks: None,
                     show_grid: true,
                 };
-                backend.draw_chart(bottom_chart, &cost_chart, None, None);
+                let _ = backend.draw_primitive(bottom_chart, &cost_chart);
             }
             None => {
-                backend.draw_list(
+                draw_list_view(backend, 
                     bottom_chart,
                     &plain_list(
                         "trend-chart-cost-empty",

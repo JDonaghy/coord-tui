@@ -580,6 +580,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: true,
             h_scroll: 0,
@@ -1575,7 +1578,7 @@ impl CoordApp {
         let stack = build_context_menu_stack(state, lh, char_w, viewport);
         let mut cache: Vec<(ContextMenu, ContextMenuLayout)> = Vec::with_capacity(stack.len());
         for (menu, layout) in &stack {
-            backend.draw_context_menu(menu, layout);
+            draw_placed_context_menu(backend, menu, layout);
             cache.push((menu.clone(), layout.clone()));
         }
         *self.context_menu_layout.borrow_mut() = cache;
@@ -1726,7 +1729,8 @@ impl CoordApp {
         Some(true)
     }
 
-    /// Move the keyboard selection within the currently-deepest open menu level,
+    /// Move the keyboard selection one step within the currently-deepest open
+    /// menu level — down for a positive `delta`, up for a negative one —
     /// skipping separators and disabled items.  No-op when no menu is open.
     pub(crate) fn context_menu_move_selection(&mut self, delta: i32) {
         let Some(ref state) = self.pending_context_menu else {
@@ -1740,17 +1744,23 @@ impl CoordApp {
         };
 
         let level_items = items_at_depth(state, depth);
-        // Build a transient quadraui menu to reuse its move_selection logic
+        // Build a transient quadraui menu to reuse its navigation logic
         // (skips separators + disabled items, wraps around).
         let qui_items: Vec<QuiContextMenuItem> = level_items.iter().map(coord_item_to_qui).collect();
         let temp = ContextMenu {
+            glyphs: Default::default(),
             id: WidgetId::new("_move"),
             items: qui_items,
             selected_idx: current_sel,
             bg: None,
             placement: ContextMenuPlacement::AnchorPoint,
         };
-        let new_sel = temp.move_selection(current_sel, delta);
+        let key = if delta < 0 {
+            quadraui::behaviour::nav::NavKey::Up
+        } else {
+            quadraui::behaviour::nav::NavKey::Down
+        };
+        let new_sel = temp.navigate(current_sel, key, 1).unwrap_or(current_sel);
 
         if let Some(ref mut s) = self.pending_context_menu {
             if depth == 0 {
@@ -1879,6 +1889,7 @@ impl CoordApp {
                 )],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Cancel — stay".into(),
                         is_default: true,
@@ -1886,6 +1897,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("force-quit"),
                         label: "Q  Force quit (session stays in tmux)".into(),
                         is_default: false,
@@ -1910,6 +1922,7 @@ impl CoordApp {
                     let where_tag = if m.is_local { "local" } else { "remote" };
                     let reach = if m.reachable { "●" } else { "○ offline?" };
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new(format!("machine:{i}")),
                         label: format!(
                             "{}  {} ({}) {}  {}",
@@ -1926,6 +1939,7 @@ impl CoordApp {
                 })
                 .collect();
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("cancel"),
                 label: "Esc  Cancel".into(),
                 is_default: false,
@@ -1955,6 +1969,7 @@ impl CoordApp {
                     let where_tag = if m.is_local { "local" } else { "remote" };
                     let reach = if m.reachable { "●" } else { "○ offline?" };
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new(format!("new-terminal-machine:{i}")),
                         label: format!(
                             "{}  {} ({}) {}  {}",
@@ -1971,6 +1986,7 @@ impl CoordApp {
                 })
                 .collect();
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("cancel"),
                 label: "Esc  Cancel".into(),
                 is_default: false,
@@ -2000,6 +2016,7 @@ impl CoordApp {
                 body: vec![StyledText::plain("Optional name (Enter to auto-name):")],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2007,6 +2024,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2043,6 +2061,7 @@ impl CoordApp {
                 )],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2050,6 +2069,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("clear"),
                         label: "Clear".into(),
                         is_default: false,
@@ -2057,6 +2077,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2081,6 +2102,7 @@ impl CoordApp {
                 .iter()
                 .enumerate()
                 .map(|(i, repo)| DialogButton {
+                    spec: None,
                     id: WidgetId::new(format!("repo:{i}")),
                     label: format!("{}  {}", i + 1, repo),
                     is_default: i == 0,
@@ -2089,6 +2111,7 @@ impl CoordApp {
                 })
                 .collect();
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("cancel"),
                 label: "Cancel".into(),
                 is_default: false,
@@ -2149,6 +2172,7 @@ impl CoordApp {
             // "Recover" — run the full (non-dry-run) diagnose.
             // Always offered; it's safe to retry if already healthy.
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("diagnose-stage"),
                 label: "R  Recover (diagnose & fix)".into(),
                 is_default: !needs_reset,
@@ -2158,6 +2182,7 @@ impl CoordApp {
             // "Reset stage" — diagnose --reset; always available as a
             // non-destructive escape hatch (keeps the branch).
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("diagnose-reset"),
                 label: "X  Reset stage (keeps branch + commits)".into(),
                 is_default: needs_reset,
@@ -2168,6 +2193,7 @@ impl CoordApp {
             // actually a pending- entry for this issue.
             if has_phantom {
                 buttons.push(DialogButton {
+                    spec: None,
                     id: WidgetId::new("diagnose-clear-phantom"),
                     label: "C  Clear phantom live session".into(),
                     is_default: false,
@@ -2176,6 +2202,7 @@ impl CoordApp {
                 });
             }
             buttons.push(DialogButton {
+                spec: None,
                 id: WidgetId::new("cancel"),
                 label: "Esc  Dismiss".into(),
                 is_default: false,
@@ -2209,6 +2236,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Cancel — discard, issue unchanged".into(),
                         is_default: false,
@@ -2216,6 +2244,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("save"),
                         label: "S  Save — draft notes + mark ready".into(),
                         is_default: true,
@@ -2223,6 +2252,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("send"),
                         label: "D  Send — save + dispatch to pipeline".into(),
                         is_default: false,
@@ -2247,6 +2277,7 @@ impl CoordApp {
                 )],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2254,6 +2285,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2288,6 +2320,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2295,6 +2328,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2330,6 +2364,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2337,6 +2372,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2411,6 +2447,7 @@ impl CoordApp {
                 body: vec![StyledText::plain(body)],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2418,6 +2455,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2451,6 +2489,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2458,6 +2497,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2492,6 +2532,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2499,6 +2540,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2528,6 +2570,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm close".into(),
                         is_default: true,
@@ -2535,6 +2578,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2557,6 +2601,7 @@ impl CoordApp {
                 body: vec![StyledText::plain("Enter a reason (optional):")],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("submit"),
                         label: "Submit".into(),
                         is_default: true,
@@ -2564,6 +2609,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2604,6 +2650,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("review"),
                         label: "⏎  Start review".into(),
                         is_default: true,
@@ -2611,6 +2658,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2665,6 +2713,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("stage-go"),
                         label: button.into(),
                         is_default: true,
@@ -2672,6 +2721,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2727,6 +2777,7 @@ impl CoordApp {
                 body: rework_body,
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("fix"),
                         label: "⏎  Save & start fix".into(),
                         is_default: true,
@@ -2734,6 +2785,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2784,6 +2836,7 @@ impl CoordApp {
                 body,
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("fix"),
                         label: "⏎  Start fix".into(),
                         is_default: true,
@@ -2791,6 +2844,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2830,6 +2884,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("force-fix"),
                         label: "⏎  Force fix".into(),
                         is_default: true,
@@ -2837,6 +2892,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2873,6 +2929,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("merge"),
                         label: "⏎  Start merge".into(),
                         is_default: true,
@@ -2880,6 +2937,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Not now".into(),
                         is_default: false,
@@ -2910,6 +2968,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Force merge".into(),
                         is_default: true,
@@ -2917,6 +2976,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(200, 80, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -2970,6 +3030,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: format!("y  Merge {} entr{}", n, if n == 1 { "y" } else { "ies" }),
                         is_default: true,
@@ -2977,6 +3038,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(60, 160, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3016,6 +3078,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Revalidate".into(),
                         is_default: true,
@@ -3023,6 +3086,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3048,6 +3112,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm kill".into(),
                         is_default: true,
@@ -3055,6 +3120,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(200, 80, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3082,6 +3148,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm stop".into(),
                         is_default: true,
@@ -3089,6 +3156,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(200, 80, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3114,6 +3182,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm kill".into(),
                         is_default: true,
@@ -3121,6 +3190,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(200, 80, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3155,6 +3225,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm restart".into(),
                         is_default: true,
@@ -3162,6 +3233,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3191,6 +3263,7 @@ impl CoordApp {
                 ))],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("yes"),
                         label: "y  Confirm purge".into(),
                         is_default: true,
@@ -3198,6 +3271,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(200, 80, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Cancel".into(),
                         is_default: false,
@@ -3247,6 +3321,7 @@ impl CoordApp {
                 ],
                 buttons: vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("mode:smoke"),
                         label: smoke_label,
                         is_default: is_smoke_default,
@@ -3254,6 +3329,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("mode:auto"),
                         label: auto_label,
                         is_default: !is_smoke_default,
@@ -3261,6 +3337,7 @@ impl CoordApp {
                         tint: None,
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("cancel"),
                         label: "Esc  Cancel".into(),
                         is_default: false,
@@ -3290,6 +3367,7 @@ impl CoordApp {
                 title: StyledText::plain("Renderer fault — session evicted"),
                 body: vec![StyledText::plain(body)],
                 buttons: vec![DialogButton {
+                    spec: None,
                     id: WidgetId::new("close"),
                     label: "Esc / Enter  Dismiss".into(),
                     is_default: true,
@@ -3323,6 +3401,7 @@ impl CoordApp {
                 title: StyledText::plain("Gate A dispatch failed"),
                 body: vec![StyledText::plain(body)],
                 buttons: vec![DialogButton {
+                    spec: None,
                     id: WidgetId::new("close"),
                     label: "Esc / Enter  Dismiss".into(),
                     is_default: true,
@@ -3360,6 +3439,7 @@ impl CoordApp {
                 title: StyledText::plain("Decomposition session dispatch failed"),
                 body: vec![StyledText::plain(body)],
                 buttons: vec![DialogButton {
+                    spec: None,
                     id: WidgetId::new("close"),
                     label: "Esc / Enter  Dismiss".into(),
                     is_default: true,
@@ -3379,6 +3459,7 @@ impl CoordApp {
             let buttons = if dlg.path.is_some() {
                 vec![
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("copy"),
                         label: "c  Copy path".into(),
                         is_default: true,
@@ -3386,6 +3467,7 @@ impl CoordApp {
                         tint: Some(Color::rgb(60, 200, 80)),
                     },
                     DialogButton {
+                        spec: None,
                         id: WidgetId::new("close"),
                         label: "Esc  Close".into(),
                         is_default: false,
@@ -3395,6 +3477,7 @@ impl CoordApp {
                 ]
             } else {
                 vec![DialogButton {
+                    spec: None,
                     id: WidgetId::new("close"),
                     label: "Esc  Close".into(),
                     is_default: true,
@@ -3477,7 +3560,7 @@ impl CoordApp {
         let layout = dialog.layout(viewport, measure, |_| {
             quadraui::ToolbarItemMeasure::new(0.0)
         });
-        backend.draw_dialog(&dialog, &layout);
+        draw_placed_dialog(backend, viewport, &dialog, &layout);
         *self.dialog_layout.borrow_mut() = Some(layout);
     }
 
@@ -4826,13 +4909,16 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: true,
             bordered: true,
             h_scroll: 0,
             max_content_width: None,
             show_v_scrollbar: false,
         };
-        backend.draw_list(modal_rect, &list);
+        draw_list_view(backend, modal_rect, &list);
     }
 
     /// #264: shell `coord refine-chat <repo> <issue>` and arm
@@ -4988,12 +5074,14 @@ impl CoordApp {
         }
         self.watch_focused = Some(aid.clone());
         // Open the inject_chat overlay so the user can type immediately.
-        let mut chat = ChatController::new("refinement-chat");
-        chat.set_status(StyledText::plain(format!(
-            "  Refinement chat → {} #{}  (Ctrl+S/Alt+Enter = send · Ctrl+N = post notes · Esc = finish)",
-            pending.repo, pending.issue_number
-        )));
-        chat.set_transcript(Vec::new());
+        let chat = InjectChat::new(
+            "refinement-chat",
+            StyledText::plain(format!(
+                "  Refinement chat → {} #{}  (Ctrl+S/Alt+Enter = send · Ctrl+N = post notes · Esc = finish)",
+                pending.repo, pending.issue_number
+            )),
+            Vec::new(),
+        );
         self.inject_chat = Some(chat);
         // #264/#818: route the user to the Pipeline view.  The Refinement
         // tab was removed in #818, so we land on Overview instead.  The
@@ -5179,9 +5267,11 @@ impl CoordApp {
             )
         };
 
-        let mut chat = ChatController::new("board-chat");
-        chat.set_status(StyledText::plain(status_hint));
-        chat.set_transcript(Vec::new());
+        let chat = InjectChat::new(
+            "board-chat",
+            StyledText::plain(status_hint),
+            Vec::new(),
+        );
         self.inject_chat = Some(chat);
 
         // Route to Board Chat tab immediately.
@@ -5307,12 +5397,14 @@ impl CoordApp {
         }
         self.watch_focused = Some(aid.clone());
 
-        let mut chat = ChatController::new("milestone-chat");
-        chat.set_status(StyledText::plain(format!(
-            "  Milestone chat → {}  (Ctrl+S/Alt+Enter = send · Esc = close)",
-            pending.label
-        )));
-        chat.set_transcript(Vec::new());
+        let chat = InjectChat::new(
+            "milestone-chat",
+            StyledText::plain(format!(
+                "  Milestone chat → {}  (Ctrl+S/Alt+Enter = send · Esc = close)",
+                pending.label
+            )),
+            Vec::new(),
+        );
         self.inject_chat = Some(chat);
 
         // Route to the Board Chat tab — milestone chats are plan/board-level
@@ -5522,7 +5614,7 @@ impl CoordApp {
     /// (`coord/decomposition_chat.py`'s dispatcher sets it). On hit, adds it
     /// to `watch_pool`, focuses it, and — mirroring
     /// `maybe_bind_pending_milestone_chat` — routes to the Board panel's
-    /// Chat sub-tab with an empty-transcript `ChatController` overlay. No
+    /// Chat sub-tab with an empty-transcript `Chat` overlay. No
     /// second toast: contract §4d's "chat ready" toast already fired at
     /// dispatch time above. Returns true when the overlay was opened.
     pub(crate) fn maybe_bind_pending_decomposition_chat(&mut self) -> bool {
@@ -5619,12 +5711,14 @@ impl CoordApp {
         }
         self.watch_focused = Some(aid.clone());
 
-        let mut chat = ChatController::new("decomposition-chat");
-        chat.set_status(StyledText::plain(format!(
-            "  Decomposition chat → {}  (Ctrl+S/Alt+Enter = send · Esc = close)",
-            pending.submission_id
-        )));
-        chat.set_transcript(Vec::new());
+        let chat = InjectChat::new(
+            "decomposition-chat",
+            StyledText::plain(format!(
+                "  Decomposition chat → {}  (Ctrl+S/Alt+Enter = send · Esc = close)",
+                pending.submission_id
+            )),
+            Vec::new(),
+        );
         self.inject_chat = Some(chat);
 
         // Route to the Board Chat tab — same redirect every sibling chat
@@ -5784,12 +5878,14 @@ impl CoordApp {
         }
         self.watch_focused = Some(aid.clone());
         // Open the inject_chat overlay.
-        let mut chat = ChatController::new("test-chat");
-        chat.set_status(StyledText::plain(format!(
-            "  Test chat → {} #{}  (Ctrl+S/Alt+Enter = send · Esc = close)",
-            pending.repo, pending.issue_number
-        )));
-        chat.set_transcript(Vec::new());
+        let chat = InjectChat::new(
+            "test-chat",
+            StyledText::plain(format!(
+                "  Test chat → {} #{}  (Ctrl+S/Alt+Enter = send · Esc = close)",
+                pending.repo, pending.issue_number
+            )),
+            Vec::new(),
+        );
         self.inject_chat = Some(chat);
         // #818: Refinement tab removed; land on Overview instead.
         // #1029 bug A: keep the ActivityBar/header chrome in sync too.
@@ -5982,7 +6078,7 @@ impl CoordApp {
 
         // Modal background (reuse the refinement-notes-modal pattern).
         let modal_rect = shrink_rect(content_rect, lh * 2.0);
-        backend.draw_list(
+        draw_list_view(backend, 
             modal_rect,
             &ListView {
                 id: WidgetId::new("file-issue-modal-bg"),
@@ -5990,6 +6086,9 @@ impl CoordApp {
                 items: Vec::new(),
                 selected_idx: 0,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                striped: false,
                 has_focus: true,
                 bordered: true,
                 h_scroll: 0,
@@ -6035,7 +6134,7 @@ impl CoordApp {
             ));
         }
 
-        backend.draw_list(
+        backend.draw_primitive(
             inner,
             &ListView {
                 id: WidgetId::new("file-issue-modal"),
@@ -6043,6 +6142,9 @@ impl CoordApp {
                 items,
                 selected_idx: 0,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                striped: false,
                 has_focus: true,
                 bordered: false,
                 h_scroll: 0,
@@ -6144,9 +6246,7 @@ impl CoordApp {
     /// after open.
     pub(crate) fn open_issue_finder(&mut self) {
         let items = self.issue_finder_items("");
-        self.issue_finder = Some(
-            DualModePaletteController::new("Find issue", None, items).with_id("issue-finder"),
-        );
+        self.issue_finder = Some(PaletteModal::new("issue-finder", "Find issue", items));
     }
 
     /// Called when the user presses Enter in the issue finder.
@@ -6309,7 +6409,7 @@ impl CoordApp {
     /// hand-tracked scroll window, and a copy-pasted `match_fg` colour
     /// literal (`Color::rgb(255, 200, 80)`) that had silently drifted from
     /// `quadraui::theme::Theme::match_fg` into a second, unlinked source of
-    /// truth. `DualModePaletteController` (already driving `command_palette`
+    /// truth. quadraui's `DualModePalette` (already driving `command_palette`
     /// and `doc_tab_picker`) owns all of that now — cursor, scroll,
     /// selection highlight, and, via `PaletteItem::match_positions`
     /// (populated in `issue_finder_items`), the per-character fuzzy-match
@@ -6319,7 +6419,7 @@ impl CoordApp {
             return;
         };
         let popup = Self::issue_finder_popup_rect(viewport);
-        finder.render(popup, backend);
+        finder.draw(popup, backend);
     }
 
     // ── Live-session display helpers ────────────────────────────────────────
@@ -6368,7 +6468,7 @@ impl CoordApp {
         let lh = backend.line_height();
         if self.chat_is_board_chat() {
             // Draw an opaque backing so the empty transcript area doesn't bleed through.
-            backend.draw_list(
+            draw_list_view(backend, 
                 content_rect,
                 &ListView {
                     id: WidgetId::new("board-chat-tab-bg"),
@@ -6376,6 +6476,9 @@ impl CoordApp {
                     items: Vec::new(),
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
                     has_focus: false,
                     bordered: true,
                     h_scroll: 0,
@@ -6384,7 +6487,7 @@ impl CoordApp {
                 },
             );
             if let Some(ref chat) = self.inject_chat {
-                chat.render(backend, content_rect);
+                chat.draw(backend, content_rect);
             }
         } else {
             // Empty state: CTA buttons + explanatory text.
@@ -6402,6 +6505,7 @@ impl CoordApp {
             let repo_known = repo.is_some();
             let toolbar = Toolbar::new(WidgetId::new("board-chat-cta")).with_buttons(vec![
                 ToolbarButton::Action {
+                    spec: None,
                     id: WidgetId::new("board-chat:refine"),
                     label: "Refine".to_string(),
                     // #80: `None` today (not the `icon_for_action`
@@ -6417,6 +6521,7 @@ impl CoordApp {
                         .to_string(),
                 },
                 ToolbarButton::Action {
+                    spec: None,
                     id: WidgetId::new("board-chat:new-issue"),
                     label: "New Issue".to_string(),
                     // #80: same reasoning as "board-chat:refine" above.
@@ -6427,7 +6532,7 @@ impl CoordApp {
                     tooltip: "Draft a new issue with AI assistance".to_string(),
                 },
             ]);
-            backend.draw_toolbar_interactive(bar_rect, &toolbar, &InteractionState::new());
+            backend.draw_dyn(bar_rect, &toolbar, &InteractionState::new());
 
             // Descriptive text below the buttons.
             let mut items: Vec<ListItem> = Vec::new();
@@ -6467,7 +6572,7 @@ impl CoordApp {
                 "  issue body.  Press f when done to file it on GitHub.",
                 Some(Color::rgb(140, 140, 160)),
             ));
-            backend.draw_list(
+            backend.draw_primitive(
                 text_rect,
                 &ListView {
                     id: WidgetId::new("board-chat-empty"),
@@ -6475,6 +6580,9 @@ impl CoordApp {
                     items,
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
                     has_focus: false,
                     bordered: false,
                     h_scroll: 0,
@@ -6570,7 +6678,7 @@ impl CoordApp {
                 // (mod.rs / render.rs changed signature — this call site is
                 // outside coord-tui#57's file scope but needed updating to
                 // keep the crate compiling). `last_chat_panel_cols` is the
-                // ballpark-only overlay width Cell; ChatController re-wraps
+                // ballpark-only overlay width Cell; the `Chat` widget re-wraps
                 // every row to its exact rect at paint time regardless.
                 chat_transcript_from_pool(old_ctx, self.last_chat_panel_cols.get().max(40))
                     .into_iter()
@@ -7209,7 +7317,7 @@ impl CoordApp {
                 "#{}: tagging status:refining…",
             ),
             // #264: Refine with chat — dispatch a refinement-chat worker
-            // and open a ChatController bound to it.
+            // and open a `Chat` widget bound to it.
             "refine-chat" => self.dispatch_refine_chat(target),
             // #pause: toggle routing-pause for a machine.
             "machine-pause" | "machine-resume" => {
@@ -8478,6 +8586,7 @@ pub(crate) fn coord_item_to_qui(it: &ContextMenuItem) -> QuiContextMenuItem {
 pub(crate) fn build_quadraui_context_menu(state: &ContextMenuState) -> ContextMenu {
     let items: Vec<QuiContextMenuItem> = state.items.iter().map(coord_item_to_qui).collect();
     ContextMenu {
+        glyphs: Default::default(),
         id: WidgetId::new("coord-context-menu"),
         items,
         selected_idx: state.selected_idx,
@@ -8576,6 +8685,7 @@ pub(crate) fn build_context_menu_stack(
 
         let qui_items: Vec<QuiContextMenuItem> = sub_coord_items.iter().map(coord_item_to_qui).collect();
         let sub_menu = ContextMenu {
+            glyphs: Default::default(),
             id: WidgetId::new("coord-context-submenu"),
             items: qui_items,
             selected_idx: selected,

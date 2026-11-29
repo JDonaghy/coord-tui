@@ -127,6 +127,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -158,6 +161,9 @@ impl CoordApp {
             // `draw_list` from painting the `▶` prefix / selected background.
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -407,6 +413,9 @@ impl CoordApp {
             // sits above. (The overshoot half is clamped by quadraui's own
             // `clamp_scroll_offset`.)
             scroll_offset: self.approved_scroll.min(sel),
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: true,
             bordered: false,
             h_scroll: 0,
@@ -481,7 +490,7 @@ impl CoordApp {
             // Contract §3d: the empty-state message deliberately never
             // contains the substring "Submission" (the header-only word) —
             // see the module doc comment on why that phrasing was picked.
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list(
                     "approved-empty",
@@ -519,11 +528,11 @@ impl CoordApp {
         // The header is painted into its own one-row rect so it stays pinned
         // while the rows below it scroll.
         let header_h = lh.min(list_rect.height);
-        backend.draw_list(
+        draw_list_view(backend, 
             Rect::new(list_rect.x, list_rect.y, list_rect.width, header_h),
             &Self::approved_header_view(),
         );
-        backend.draw_list(
+        draw_list_view(backend, 
             Rect::new(
                 list_rect.x,
                 list_rect.y + header_h,
@@ -537,7 +546,7 @@ impl CoordApp {
             if let Some(entry) = self.approved_selected() {
                 let rect_width = detail_rect.width.round().max(0.0) as usize;
                 let wrap_width = rect_width.saturating_sub(APPROVED_DETAIL_LABEL_WIDTH).max(20);
-                backend.draw_list(
+                draw_list_view(backend, 
                     detail_rect,
                     &ListView {
                         id: WidgetId::new("approved-detail"),
@@ -545,6 +554,9 @@ impl CoordApp {
                         items: Self::approved_detail_items(entry, wrap_width, rect_width),
                         selected_idx: 0,
                         scroll_offset: 0,
+                        items_window: None,
+                        scroll_px: None,
+                        striped: false,
                         has_focus: false,
                         bordered: false,
                         h_scroll: 0,

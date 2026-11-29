@@ -11,9 +11,9 @@ stage-to-stage handoffs. Rust, ratatui, [quadraui](https://github.com/JDonaghy/q
 
 ## Working on this repo — the `quadraui` pin
 
-**`coord-tui` pins `quadraui` to a git rev in `Cargo.toml`**
-(`quadraui = { git = "https://github.com/JDonaghy/quadraui", rev = "<sha>" }`, #1973) —
-never edit that `rev` as a shortcut for co-development, and never build against whatever
+**`coord-tui` pins `quadraui` to a crates.io release in `Cargo.toml`**
+(`quadraui = { version = "0.12", ... }`; a git-rev pin, #1973, when tracking an unreleased
+quadraui) — never edit that pin as a shortcut for co-development, and never build against whatever
 happens to be checked out in `~/src/quadraui`; a quadraui merge broke this crate's build
 with zero commits here and no warning once already, which is exactly what the pin prevents.
 Bumping the pin deliberately, and building against an unmerged quadraui branch/PR without

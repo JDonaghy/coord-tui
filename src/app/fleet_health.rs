@@ -280,7 +280,7 @@ impl CoordApp {
 
         let rect = Self::fleet_health_overlay_rect(main);
         let total = items.len();
-        backend.draw_list(
+        draw_list_view(backend, 
             rect,
             &ListView {
                 id: WidgetId::new("fleet-health-overlay"),
@@ -288,6 +288,9 @@ impl CoordApp {
                 items,
                 selected_idx: 0,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                striped: false,
                 has_focus: false,
                 bordered: true,
                 h_scroll: 0,

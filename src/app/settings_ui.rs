@@ -895,7 +895,7 @@ impl CoordApp {
         // content changes (transcript / SSE drain) below.
         if let Some(ref mut chat) = self.inject_chat {
             self.inject_spinner_frame = self.inject_spinner_frame.wrapping_add(1);
-            chat.set_spinner_frame(self.inject_spinner_frame);
+            chat.chat.spinner_frame = self.inject_spinner_frame;
         }
 
         // #235: Drain Phase 1 build completions and toast the outcome.
@@ -1662,6 +1662,9 @@ impl CoordApp {
             items: Vec::new(),
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -1681,8 +1684,8 @@ impl CoordApp {
     /// metrics were sized for a different rect than where it was actually
     /// drawn.  One rect ⇒ no drift.
     ///
-    /// Field IDs are stable across renders so the `FormController` can
-    /// match events correctly.
+    /// Field IDs are stable across renders so the form's interaction state
+    /// (`settings_form_state`) keeps matching the same fields.
     pub(crate) fn build_settings_form(&self) -> Form {
         let mut fields: Vec<FormField> = Vec::new();
 
@@ -1698,6 +1701,7 @@ impl CoordApp {
             hint: StyledText::plain("Visual style (Light/High Contrast coming soon)"),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
         // #81: Codicon (Nerd Font) icons for the whole activity bar, with
         // each panel's pre-#81 character kept as the fallback. Off by
@@ -1714,6 +1718,7 @@ impl CoordApp {
             ),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
 
         // ── Refresh ────────────────────────────────────────────────────
@@ -1731,6 +1736,7 @@ impl CoordApp {
             hint: StyledText::plain("How often the board is reloaded from the database"),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
 
         // ── Notifications ──────────────────────────────────────────────
@@ -1744,6 +1750,7 @@ impl CoordApp {
             hint: StyledText::plain("Ring a bell when an assignment finishes"),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
 
         // ── Watch Overlay ──────────────────────────────────────────────
@@ -1758,6 +1765,7 @@ impl CoordApp {
             hint: StyledText::plain("How long a fetched log is reused before re-requesting"),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
 
         // ── Keybindings ────────────────────────────────────────────────
@@ -1780,6 +1788,7 @@ impl CoordApp {
             hint: StyledText::plain("Key to force-refresh issues from GitHub. Empty = disabled."),
             disabled: false,
             validation: None,
+            ..form_field_defaults()
         });
 
         // ── Machine Models ─────────────────────────────────────────────
@@ -1794,6 +1803,7 @@ impl CoordApp {
                 hint: StyledText::plain("Machines are discovered from coordinator.yml"),
                 disabled: true,
                 validation: None,
+                ..form_field_defaults()
             });
         }
         for machine in &self.data.machines {
@@ -1815,6 +1825,7 @@ impl CoordApp {
                 ),
                 disabled: false,
                 validation: None,
+                ..form_field_defaults()
             });
         }
 
@@ -1830,8 +1841,9 @@ impl CoordApp {
             id: WidgetId::new("settings-form"),
             fields,
             focused_field,
-            scroll_offset: self.settings_form.borrow().scroll_offset(),
+            scroll_offset: self.settings_form_state.borrow().scroll_offset.unwrap_or(0),
             has_focus: true,
+            ..form_base(ControlWidth::ContentEnd)
         }
     }
 
@@ -2000,6 +2012,7 @@ pub(crate) fn settings_label(text: &str) -> FormField {
         hint: StyledText::default(),
         disabled: false,
         validation: None,
+        ..form_field_defaults()
     }
 }
 

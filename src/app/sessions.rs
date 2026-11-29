@@ -1323,6 +1323,7 @@ impl CoordApp {
                 ),
             ],
             buttons: vec![DialogButton {
+                spec: None,
                 id: WidgetId::new("close"),
                 label: "Esc  Dismiss".into(),
                 is_default: true,
@@ -3014,13 +3015,13 @@ impl CoordApp {
                     rect.width,
                     rect.height - term_rect.height,
                 );
-                backend.draw_list(hint_rect, &app.terminal_copy_hint_list());
+                draw_list_view(backend, hint_rect, &app.terminal_copy_hint_list());
             }
         };
 
         let Some(issue_key) = self.selected_issue_key() else {
             // No issue selected — show a neutral placeholder.
-            backend.draw_list(
+            draw_list_view(backend, 
                 term_rect,
                 &ListView {
                     id: WidgetId::new("detail-terminal-no-issue"),
@@ -3031,6 +3032,9 @@ impl CoordApp {
                     )],
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
                     has_focus: false,
                     bordered: false,
                     h_scroll: 0,
@@ -3053,7 +3057,7 @@ impl CoordApp {
                 WidgetId::new(format!("detail-terminal:{}:{}", issue_key.0, issue_key.1)),
                 sb,
             );
-            backend.draw_terminal(term_rect, &snapshot);
+            backend.draw_dyn(term_rect, &snapshot, &InteractionState::new());
         } else {
             // Session pending or spawn error.
             let (msg, color) = match self.detail_terminal_spawn_errors.get(&issue_key) {
@@ -3066,7 +3070,7 @@ impl CoordApp {
                     Color::rgb(180, 180, 180),
                 ),
             };
-            backend.draw_list(
+            draw_list_view(backend, 
                 term_rect,
                 &ListView {
                     id: WidgetId::new("detail-terminal-placeholder"),
@@ -3074,6 +3078,9 @@ impl CoordApp {
                     items: vec![activity_item(&msg, color)],
                     selected_idx: 0,
                     scroll_offset: 0,
+                    items_window: None,
+                    scroll_px: None,
+                    striped: false,
                     has_focus: false,
                     bordered: false,
                     h_scroll: 0,

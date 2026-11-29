@@ -259,7 +259,7 @@
     // `fmt_dur`'s largest unit is the hour, which is right for a *duration*
     // but unbounded for an *age*: a year-old timestamp rendered
     // `9732h35m ago` (12 cells) and got clipped to `9732h35m …` in the Audit
-    // Time column (`ColumnWidth::Fixed(11.0)` -> 10 usable), losing the `ago`
+    // Time column (`ColumnWidth::Native(11.0)` -> 10 usable), losing the `ago`
     // suffix #1039 contract §4a requires. Ages now roll up to whole days.
     //
     // Helper: build a ts that is exactly `age_secs` in the past.
@@ -792,8 +792,10 @@
         let mut app = make_app_with_assignments(assignments);
         // Section 0 = search form; section 1 = repo-a (running first).
         // #406: Path is now 3-level: [milestone_idx=0, status_idx=0 (In-flight), issue_idx=0].
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0, 0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0, 0]);
+        }
         let sel = app.board_selected_issue();
         assert!(sel.is_some(), "expected Some, got None");
         let (repo, issue_num) = sel.unwrap();
@@ -2745,6 +2747,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
         BoardData {
             assignments: vec![work],
@@ -6064,6 +6070,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         }
     }
 
@@ -6548,6 +6558,9 @@
     /// segments) over `labels`, with `active` marked active.
     fn tab_bar_from_labels(labels: &[&str], active: usize, scroll_offset: usize) -> TabBar {
         TabBar {
+            chrome: Default::default(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("test-tabs"),
             tabs: labels
                 .iter()
@@ -6626,15 +6639,40 @@
         // bar's left edge starting at index 2. A click there resolves to the
         // absolute index 2, not 0.
         let labels = [" Pipeline ", " Issue ", " Stages ", " Log "];
-        // 10+7+8+5 = 30 cells of tabs in a 15-cell bar → the layout honours
+        // 10+7+8+5 = 30 cells of labels (plus a 1-cell `│` rule each) in a
+        // 15-cell bar → while the active tab is on screen the layout honours
         // the caller's offset (scroll arrows are disabled in both backends),
-        // painting " Stages " at 0..8 and " Log " at 8..13.
+        // painting " Stages " at 0..9 and " Log " at 9..15.
         let bar_rect = Rect::new(0.0, 0.0, 15.0, 1.0);
-        assert_eq!(hit_tab(&labels, bar_rect, 3.0, 2), Some(2));
-        assert_eq!(hit_tab(&labels, bar_rect, 9.0, 2), Some(3));
+        assert_eq!(hit_active_tab(&labels, bar_rect, 3.0, 3, 2), Some(2));
+        assert_eq!(hit_active_tab(&labels, bar_rect, 9.0, 3, 2), Some(3));
         // The scrolled-away tabs are unreachable by click — they are not
         // painted, so there is nothing under the cursor to resolve to.
-        assert_eq!(hit_tab(&labels, bar_rect, 3.0, 0), Some(0));
+        assert_eq!(hit_active_tab(&labels, bar_rect, 3.0, 0, 0), Some(0));
+    }
+
+    #[test]
+    fn resolve_tab_bar_click_scrolls_the_active_tab_into_view() {
+        // #605: an offset that would hide the active tab is corrected by the
+        // bar's own layout, so the painter and the click path both see the
+        // active last tab without the host probing offsets.
+        let labels = [" Pipeline ", " Issue ", " Stages ", " Log "];
+        let bar_rect = Rect::new(0.0, 0.0, 15.0, 1.0);
+        assert_eq!(hit_active_tab(&labels, bar_rect, 9.0, 3, 0), Some(3));
+        assert_eq!(hit_active_tab(&labels, bar_rect, 3.0, 3, 0), Some(2));
+    }
+
+    fn hit_active_tab(
+        labels: &[&str],
+        bar_rect: Rect,
+        click_x: f32,
+        active: usize,
+        scroll_offset: usize,
+    ) -> Option<usize> {
+        let bar = tab_bar_from_labels(labels, active, scroll_offset);
+        let backend = quadraui::tui::TuiBackend::new();
+        resolve_tab_bar_click(&bar, bar_rect, click_x, &backend, &TabChrome::default())
+            .map(tab_click_index)
     }
 
     /// #7: the within-tab close/body split now comes off the BACKEND's
@@ -6648,6 +6686,9 @@
     fn resolve_tab_bar_click_splits_close_glyph_from_body() {
         let label = "#101 Fix… ";
         let bar = TabBar {
+            chrome: Default::default(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("test-doc-tabs"),
             tabs: vec![TabItem {
                 label: label.to_string(),
@@ -6665,15 +6706,20 @@
         let backend = quadraui::tui::TuiBackend::new();
         let bar_rect = Rect::new(20.0, 0.0, 40.0, 1.0);
         let close_x = {
-            #[allow(deprecated)]
-            let hits = backend.tab_bar_layout_with_chrome(
-                Rect::new(0.0, 0.0, bar_rect.width, bar_rect.height),
-                &bar,
-                &doc_tab_chrome(),
-            );
-            #[allow(deprecated)]
-            let (start, _) = hits.close_bounds[0].expect("a closable tab reports a close box");
-            start as f32
+            let chromed = TabBar {
+                chrome: doc_tab_chrome(),
+                ..bar.clone()
+            };
+            let layout = backend
+                .layout_primitive(
+                    Rect::new(0.0, 0.0, bar_rect.width, bar_rect.height),
+                    &chromed,
+                )
+                .layout;
+            layout.visible_tabs[0]
+                .close_bounds
+                .expect("a closable tab reports a close box")
+                .x
         };
         assert_eq!(
             resolve_tab_bar_click(
@@ -6710,6 +6756,41 @@
         // And the active tab fits within the width from that offset.
         let used: usize = labels[off..].iter().map(|l| l.chars().count()).sum();
         assert!(used <= 20, "tabs from the offset fit the available width");
+    }
+
+    /// #605 end to end: on a main panel too narrow for all six Pipeline
+    /// detail tabs, the bar paints scrolled so the active Completed tab is
+    /// visible, and a click on a tab the scrolled bar painted — located by
+    /// the painted layout, not by coordinates — activates that tab. The
+    /// click path resolves the same corrected scroll offset the painter
+    /// used, so the click lands on the tab under the pointer.
+    #[test]
+    fn tuidriver_pipeline_detail_tab_click_on_scrolled_bar_activates_painted_tab() {
+        use quadraui::tui::testing::driver_with_shell;
+
+        let app = make_completed_app();
+        let mut driver = driver_with_shell(app, CoordApp::shell_config(), 80, 30);
+        driver.render();
+        let bar = WidgetId::new("pipeline-detail-tabs");
+        let before = driver.screen();
+        assert!(
+            driver.tab_center(&bar, 0).is_none(),
+            "sanity: the bar must be scrolled past Overview at this width:\n{before}"
+        );
+        assert!(
+            driver.screen_contains("A#201"),
+            "sanity: the Completed grid must be showing:\n{before}"
+        );
+        let (x, y) = driver
+            .tab_center(&bar, 3)
+            .unwrap_or_else(|| panic!("Summary tab not painted:\n{before}"));
+        driver.click(x, y);
+        driver.render();
+        let after = driver.screen();
+        assert!(
+            !driver.screen_contains("A#201"),
+            "clicking the painted Summary tab must leave the Completed grid:\n{after}"
+        );
     }
 
     #[test]
@@ -6766,11 +6847,11 @@
         );
         let pv_rect = pipeline_detail_pv_rect(pv_origin, lh);
         // Match the production hit-test: stripped view, no action bounds,
-        // and the same `Backend::pipeline_view_layout` production now uses
+        // and the same `layout_primitive` production now uses
         // (#1377) rather than a hand-rolled re-derivation.
         let backend = quadraui::tui::TuiBackend::new();
         let view = app.build_pipeline_widget().expect("widget");
-        let layout = backend.pipeline_view_layout(pv_rect, &pipeline_view_for_render(&view));
+        let layout = backend.layout_primitive(pv_rect, &pipeline_view_for_render(&view)).layout;
 
         let work_stage = &layout.stages[0];
         let bb = work_stage.box_bounds;
@@ -6857,11 +6938,11 @@
         ];
         let mut app = make_app_with_assignments(assignments);
         // Simulate the user having scrolled the sidebar panel.
-        app.board_sidebar.set_panel_scroll(42.0);
+        app.board_sidebar.panel_scroll = 42.0;
         // A 5-second data refresh triggers rebuild_board_sidebar().
         app.rebuild_board_sidebar();
         assert_eq!(
-            app.board_sidebar.panel_scroll(),
+            app.board_sidebar.panel_scroll,
             42.0,
             "panel_scroll should survive rebuild"
         );
@@ -6875,15 +6956,17 @@
         ];
         let mut app = make_app_with_assignments(assignments);
         // Section 0 = search form; section 1 = repo-a; section 2 = repo-b.
-        app.board_sidebar.set_collapsed(1, true);
-        assert!(app.board_sidebar.is_collapsed(1));
+        if let Some(s) = app.board_sidebar.sections.get_mut(1) {
+            s.collapsed = true;
+        }
+        assert!(app.board_sidebar.sections.get(1).is_some_and(|s| s.collapsed));
         app.rebuild_board_sidebar();
         assert!(
-            app.board_sidebar.is_collapsed(1),
+            app.board_sidebar.sections.get(1).is_some_and(|s| s.collapsed),
             "collapsed state should survive rebuild"
         );
         assert!(
-            !app.board_sidebar.is_collapsed(2),
+            !app.board_sidebar.sections.get(2).is_some_and(|s| s.collapsed),
             "uncollapsed section should remain uncollapsed"
         );
     }
@@ -6906,7 +6989,7 @@
         app.rebuild_board_sidebar();
         // Section 0 = search form; section 1 = empty-repo.
         assert!(
-            app.board_sidebar.is_collapsed(1),
+            app.board_sidebar.sections.get(1).is_some_and(|s| s.collapsed),
             "empty repo should be auto-collapsed on first build"
         );
     }
@@ -7324,7 +7407,7 @@
         // route to Completed.
         seed_open_issue_records(&mut app, "repo-a", &[10, 20]);
         app.select_issue("repo-a", 20);
-        let path = app.board_sidebar.selected_path(1).cloned();
+        let path = app.board_sidebar.tree(1).and_then(|t| t.selected_path.as_ref()).cloned();
         // The flat order inside the No-milestone group is sorted by issue
         // number; #20 sits at index 1 (after #10).
         // Accept both orderings in case sort order differs.
@@ -7782,6 +7865,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // Has assignment → in-progress, even though status:ready label is set.
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
@@ -8361,6 +8448,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
         assert_eq!(section, "new");
@@ -8500,6 +8591,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // is_closed wins over has-assignment.
         let section = app.pipeline_lifecycle_section(&app.pipeline_issues[0]);
@@ -8772,6 +8867,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
 
         // With no queue entry but a merged work assignment, Merge stage → Done.
@@ -9079,14 +9178,14 @@
     fn rebuild_pipeline_sidebar_preserves_panel_scroll() {
         let mut app = make_pipeline_app();
         // Set a non-zero panel scroll (simulating the user having scrolled).
-        app.pipeline_sidebar.set_panel_scroll(42.0);
-        assert_eq!(app.pipeline_sidebar.panel_scroll(), 42.0);
+        app.pipeline_sidebar.panel_scroll = 42.0;
+        assert_eq!(app.pipeline_sidebar.panel_scroll, 42.0);
 
         // Simulate a refresh that doesn't change the issue list.
         app.rebuild_pipeline_sidebar(None);
 
         assert_eq!(
-            app.pipeline_sidebar.panel_scroll(),
+            app.pipeline_sidebar.panel_scroll,
             42.0,
             "panel scroll must survive rebuild — otherwise the view yanks to top on refresh",
         );
@@ -9123,23 +9222,25 @@
         assert_eq!(app.pipeline_state_section_names, vec!["in-progress", "new"]);
         // #2405: #815's collapsed-by-default carve-out was Done-only and went
         // with the section — every remaining section starts expanded.
-        assert!(!app.pipeline_sidebar.is_collapsed(1));
-        assert!(!app.pipeline_sidebar.is_collapsed(2));
+        assert!(!app.pipeline_sidebar.sections.get(1).is_some_and(|s| s.collapsed));
+        assert!(!app.pipeline_sidebar.sections.get(2).is_some_and(|s| s.collapsed));
 
         // Collapse New, leave In-progress expanded (user action).
-        app.pipeline_sidebar.set_collapsed(2, true);
-        assert!(!app.pipeline_sidebar.is_collapsed(1));
-        assert!(app.pipeline_sidebar.is_collapsed(2));
+        if let Some(s) = app.pipeline_sidebar.sections.get_mut(2) {
+            s.collapsed = true;
+        }
+        assert!(!app.pipeline_sidebar.sections.get(1).is_some_and(|s| s.collapsed));
+        assert!(app.pipeline_sidebar.sections.get(2).is_some_and(|s| s.collapsed));
 
         // Rebuild — collapse state must be preserved across rebuild.
         app.rebuild_pipeline_sidebar(None);
 
         assert!(
-            !app.pipeline_sidebar.is_collapsed(1),
+            !app.pipeline_sidebar.sections.get(1).is_some_and(|s| s.collapsed),
             "In-progress section stays expanded across rebuild",
         );
         assert!(
-            app.pipeline_sidebar.is_collapsed(2),
+            app.pipeline_sidebar.sections.get(2).is_some_and(|s| s.collapsed),
             "New section collapse state must survive rebuild",
         );
     }
@@ -9172,8 +9273,11 @@
         });
         app.rebuild_pipeline_sidebar(None);
         assert_eq!(app.pipeline_state_section_names, vec!["new"]);
-        app.pipeline_sidebar.set_collapsed(1, true); // collapse New (section 1)
-        assert!(app.pipeline_sidebar.is_collapsed(1));
+        // Collapse New (section 1).
+        if let Some(s) = app.pipeline_sidebar.sections.get_mut(1) {
+            s.collapsed = true;
+        }
+        assert!(app.pipeline_sidebar.sections.get(1).is_some_and(|s| s.collapsed));
 
         // Dispatch work on a second issue — "in-progress" sorts before "new",
         // so New moves to section 2. Collapse state is keyed by NAME, so it
@@ -9197,11 +9301,11 @@
 
         assert_eq!(app.pipeline_state_section_names, vec!["in-progress", "new"]);
         assert!(
-            !app.pipeline_sidebar.is_collapsed(1),
+            !app.pipeline_sidebar.sections.get(1).is_some_and(|s| s.collapsed),
             "In-progress section must not be retroactively collapsed",
         );
         assert!(
-            app.pipeline_sidebar.is_collapsed(2),
+            app.pipeline_sidebar.sections.get(2).is_some_and(|s| s.collapsed),
             "New collapse state followed from section 1 to section 2",
         );
     }
@@ -9213,7 +9317,7 @@
     fn rebuild_pipeline_sidebar_preserves_both_selection_and_scroll() {
         let mut app = make_pipeline_app();
         app.pipeline_sel = Some(0);
-        app.pipeline_sidebar.set_panel_scroll(17.5);
+        app.pipeline_sidebar.panel_scroll = 17.5;
 
         let prev_sel = app.capture_pipeline_selection_id();
         let mut new_issues = vec![PipelineIssue {
@@ -9241,7 +9345,7 @@
             "selection still on the original issue",
         );
         assert_eq!(
-            app.pipeline_sidebar.panel_scroll(),
+            app.pipeline_sidebar.panel_scroll,
             17.5,
             "scroll preserved alongside selection",
         );
@@ -9445,16 +9549,18 @@
         app.board_search.insert_char('h');
         app.board_search.insert_char('i');
         app.rebuild_board_sidebar();
-        assert!(app.board_sidebar.form_has_focus(0), "precondition: form focused");
+        assert!(app.board_sidebar.sections.first().is_some_and(|s| s.form().is_some() && s.form_focused), "precondition: form focused");
 
         // Replicate what the keyboard ESC arm does:
         app.board_search.clear(); // sets focused = false
-        app.board_sidebar.focus_form(0, false);
+        if let Some(s) = app.board_sidebar.sections.get_mut(0) {
+            s.form_focused = false;
+        }
         app.rebuild_board_sidebar();
 
         assert!(!app.board_search.focused, "filter must be unfocused after ESC");
         assert!(app.board_search.is_empty(), "filter must be cleared after ESC");
-        assert!(!app.board_sidebar.form_has_focus(0), "quadraui form must be unfocused");
+        assert!(!app.board_sidebar.sections.first().is_some_and(|s| s.form().is_some() && s.form_focused), "quadraui form must be unfocused");
     }
 
     /// ESC while the filter is focused AND empty blurs instead of quitting (#566).
@@ -9469,11 +9575,13 @@
 
         // Replicate the #646 ESC arm:
         app.board_search.clear();
-        app.board_sidebar.focus_form(0, false);
+        if let Some(s) = app.board_sidebar.sections.get_mut(0) {
+            s.form_focused = false;
+        }
         app.rebuild_board_sidebar();
 
         assert!(!app.board_search.focused, "ESC on empty focused filter must blur, not quit");
-        assert!(!app.board_sidebar.form_has_focus(0), "quadraui form must be unfocused");
+        assert!(!app.board_sidebar.sections.first().is_some_and(|s| s.form().is_some() && s.form_focused), "quadraui form must be unfocused");
     }
 
     /// ESC while the pipeline filter is focused blurs it.
@@ -9486,11 +9594,13 @@
 
         // Replicate the #646 ESC arm:
         app.pipeline_search.clear();
-        app.pipeline_sidebar.focus_form(0, false);
+        if let Some(s) = app.pipeline_sidebar.sections.get_mut(0) {
+            s.form_focused = false;
+        }
         app.rebuild_pipeline_sidebar(None);
 
         assert!(!app.pipeline_search.focused, "pipeline filter must blur on ESC");
-        assert!(!app.pipeline_sidebar.form_has_focus(0), "pipeline quadraui form must be unfocused");
+        assert!(!app.pipeline_sidebar.sections.first().is_some_and(|s| s.form().is_some() && s.form_focused), "pipeline quadraui form must be unfocused");
     }
 
     /// Focusing the filter, then clearing + rebuilding, leaves it unfocused
@@ -9500,13 +9610,17 @@
         let mut app = make_app_default();
         // Focus then immediately blur without the sidebar rebuild in between.
         app.board_search.focused = true;
-        app.board_sidebar.focus_form(0, true);
+        if let Some(s) = app.board_sidebar.sections.get_mut(0) {
+            s.form_focused = true;
+        }
         // Now blur:
         app.board_search.focused = false;
-        app.board_sidebar.focus_form(0, false);
+        if let Some(s) = app.board_sidebar.sections.get_mut(0) {
+            s.form_focused = false;
+        }
         app.rebuild_board_sidebar(); // rebuild must not re-focus
         assert!(!app.board_search.focused);
-        assert!(!app.board_sidebar.form_has_focus(0), "rebuild must not re-apply focus when board_search.focused is false");
+        assert!(!app.board_sidebar.sections.first().is_some_and(|s| s.form().is_some() && s.form_focused), "rebuild must not re-apply focus when board_search.focused is false");
     }
 
     // ── Pipeline FILTER box ───────────────────────────────────────────────
@@ -9668,7 +9782,7 @@
         );
         // The active section is a state section, i.e. >= search_offset (1),
         // never the FILTER form at section 0.
-        let active = app.pipeline_sidebar.active_section().unwrap();
+        let active = app.pipeline_sidebar.active_section.unwrap();
         assert!(
             active >= 1,
             "active section is a state section, not the FILTER form"
@@ -9891,6 +10005,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         }
     }
 
@@ -14407,6 +14525,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert!(app.issue_has_any_assignment(issue));
@@ -14504,6 +14626,10 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
+                mode: None,
+                mode_degraded_reason: None,
+                phases_json: None,
             });
         }
         let issue = &app.pipeline_issues[0];
@@ -14595,6 +14721,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // Same issue number but different repo — should be excluded.
         app.data.assignments.push(Assignment {
@@ -14675,6 +14805,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];  // coord_repo = Some("api")
         let total = app.issue_total_cost(issue).expect("should have cost");
@@ -14766,6 +14900,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // Interactive session — cost_usd is None (Max subscription).
         app.data.assignments.push(Assignment {
@@ -14846,6 +14984,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         let total = app.issue_total_cost(issue).expect("should have cost from auto assignment");
@@ -14942,6 +15084,10 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
+                mode: None,
+                mode_degraded_reason: None,
+                phases_json: None,
             });
         }
         let issue = &app.pipeline_issues[0];
@@ -15032,6 +15178,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // Same issue number, different repo — should be excluded.
         app.data.assignments.push(Assignment {
@@ -15112,6 +15262,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];  // coord_repo = Some("api")
         assert_eq!(app.issue_total_tokens(issue), 1200, "expected 1000+200=1200 for api repo only");
@@ -15211,6 +15365,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -15310,6 +15468,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.derive_current_stage(issue), "done");
@@ -15523,6 +15685,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         // Work stage ran → Done.
@@ -15646,6 +15812,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Active);
@@ -15732,6 +15902,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -15823,6 +15997,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         // Newer successful retry.
         app.data.assignments.push(Assignment {
@@ -15903,6 +16081,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "work"), StageStatus::Done);
@@ -15991,6 +16173,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         // issue.coord_repo == "api", assignment.repo == "different-repo" →
@@ -16161,6 +16347,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         assert_eq!(view.stages[0].label, "Work");
@@ -16269,6 +16459,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         app.data.assignments.push(Assignment {
             id: "r1".to_string(),
@@ -16348,6 +16542,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         // Work + Review done; Merge is Pending (no merge_queue entry yet) and
@@ -17263,6 +17461,10 @@
                 premise_rechecked_at: None,
                 premise_rechecked_reason: None,
                 test_confirmation: None,
+                review_scoped_work_id: None,
+                mode: None,
+                mode_degraded_reason: None,
+                phases_json: None,
             });
         }
         app.data.merge_queue.push(MergeQueueEntry {
@@ -17381,6 +17583,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         assert_eq!(view.stages[0].status, StageStatus::Failed);
@@ -17513,6 +17719,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let view = app.build_pipeline_widget().unwrap();
         for stage in &view.stages {
@@ -17653,6 +17863,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0];
         assert_eq!(app.stage_status_for(issue, "plan"), StageStatus::Done);
@@ -17747,6 +17961,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0].clone();
         let id = app.find_done_plan_assignment_id(issue, "api");
@@ -17835,6 +18053,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
         let issue = &app.pipeline_issues[0].clone();
         assert_eq!(app.find_done_plan_assignment_id(issue, "api"), None);
@@ -18381,9 +18603,11 @@
         // the "No milestone" milestone).
         let mut app = make_app_with_one_completed_issue();
         // Section 1 = repo-a (section 0 is the search form).
-        app.board_sidebar.set_active_section(Some(1));
+        app.board_sidebar.active_section = Some(1);
         // Path [0, 0]: milestone 0 ("No milestone"), status 0 ("Completed").
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
         assert!(app.board_selection_in_completed_group());
     }
 
@@ -18392,8 +18616,10 @@
         // Issue row within Completed group.
         // #406: path is now 3-level: [milestone_idx, status_idx, issue_idx].
         let mut app = make_app_with_one_completed_issue();
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0, 0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0, 0]);
+        }
         assert!(app.board_selection_in_completed_group());
     }
 
@@ -18402,8 +18628,10 @@
         // Running group only — group_idx 0 is "Running", not "Completed".
         let assignments = vec![make_assignment_typed("running", 10, "repo-a", Some("work"))];
         let mut app = make_app_with_assignments(assignments);
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0]);
+        }
         assert!(!app.board_selection_in_completed_group());
     }
 
@@ -18411,8 +18639,10 @@
     fn purge_guard_false_when_failed_group_selected() {
         let assignments = vec![make_assignment_typed("failed", 10, "repo-a", Some("work"))];
         let mut app = make_app_with_assignments(assignments);
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0]);
+        }
         assert!(!app.board_selection_in_completed_group());
     }
 
@@ -20010,7 +20240,9 @@
         // #6: geometry comes from `Backend::toolbar_layout` — the backend's
         // own paint-free measurer — not a hand-rolled cell-width copy.
         let backend = quadraui::tui::TuiBackend::new();
-        let layout = backend.toolbar_layout(Rect::new(0.0, 0.0, 200.0, 1.0), &bar);
+        let layout = backend
+            .layout_primitive(Rect::new(0.0, 0.0, 200.0, 1.0), &bar)
+            .layout;
         let visible = layout
             .visible_items
             .iter()
@@ -25001,6 +25233,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         }];
 
         let result = parse_session_summaries_from_comments(&comments, &assignments);
@@ -25172,6 +25408,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
         let result = parse_session_summaries_from_comments(&comments, &[fix_assignment]);
         assert_eq!(result.len(), 1);
@@ -25384,6 +25624,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         let data = BoardData {
@@ -25525,6 +25769,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
         let sibling = Assignment {
             id: "41249c1cebbd".to_string(),
@@ -25606,6 +25854,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         let data = BoardData {
@@ -25743,6 +25995,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         let data = BoardData {
@@ -26358,6 +26614,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         let data = BoardData {
@@ -26834,6 +27094,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
         let mut app = make_test_app(BoardData {
             assignments: vec![work_assignment],
@@ -28880,7 +29144,7 @@
             "select_issue + board_selected_issue should round-trip",
         );
         // #410: Path must be exactly 2-level: [milestone_idx, issue_idx].
-        let path = app.board_sidebar.selected_path(1).cloned();
+        let path = app.board_sidebar.tree(1).and_then(|t| t.selected_path.as_ref()).cloned();
         assert!(
             path.as_ref().map(|p| p.len()) == Some(2),
             "path should be 2-level, got {:?}",
@@ -29015,9 +29279,9 @@
     #[test]
     fn tuidriver_board_milestone_click_expands_collapsed_milestone() {
         // #857: clicking a collapsed (non-in-flight) milestone header must
-        // expand it and reveal its issue — full event round-trip. Unlike
-        // Pipeline, a Board milestone header toggles on a plain row click
-        // (`SidebarEvent::RowSelected`), not just the chevron — see the
+        // expand it and reveal its issue — full event round-trip. A Board
+        // milestone header toggles on a plain row click
+        // (`SidebarAction::RowSelected`), not just the chevron — see the
         // `path.len() == 1` arm in events.rs — so clicking directly on the
         // text found by `find()` is sufficient.
         use quadraui::tui::testing::driver_with_shell;
@@ -29466,27 +29730,30 @@
             .position(|&k| k == "in-progress")
             .expect("in-progress section must exist")
             + 1; // + search_offset
-        app.pipeline_sidebar.set_active_section(Some(section));
+        app.pipeline_sidebar.active_section = Some(section);
 
         // api (gi=0) → v1.0 (mi=0) → #10 (ii=0).
-        app.pipeline_sidebar
-            .set_selected_path(section, Some(vec![0, 0, 0]));
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(vec![0, 0, 0]);
+        }
         let idx = app
             .selected_pipeline_index()
             .expect("3-level issue path must resolve");
         assert_eq!(app.pipeline_issues[idx].number, 10);
 
         // api (gi=0) → v2.0 (mi=1) → #20 (ii=0).
-        app.pipeline_sidebar
-            .set_selected_path(section, Some(vec![0, 1, 0]));
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(vec![0, 1, 0]);
+        }
         let idx = app
             .selected_pipeline_index()
             .expect("3-level issue path must resolve");
         assert_eq!(app.pipeline_issues[idx].number, 20);
 
         // A 2-level path (milestone header selected) must resolve to None.
-        app.pipeline_sidebar
-            .set_selected_path(section, Some(vec![0, 0]));
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(vec![0, 0]);
+        }
         assert_eq!(
             app.selected_pipeline_index(),
             None,
@@ -29494,8 +29761,9 @@
         );
 
         // A 1-level path (repo header selected) must also resolve to None.
-        app.pipeline_sidebar
-            .set_selected_path(section, Some(vec![0]));
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(vec![0]);
+        }
         assert_eq!(
             app.selected_pipeline_index(),
             None,
@@ -29901,8 +30169,10 @@
             .expect("the nested child must be locatable");
         assert!(path.len() >= 4, "must be a nested path (deeper than a top-level row): {path:?}");
         assert_eq!(sel, Some(child_idx), "resolves to the child's own index, not the epic's");
-        app.pipeline_sidebar.set_active_section(Some(section));
-        app.pipeline_sidebar.set_selected_path(section, Some(path));
+        app.pipeline_sidebar.active_section = Some(section);
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(path);
+        }
         app.pipeline_sel = app.selected_pipeline_index();
         assert_eq!(app.pipeline_sel, Some(child_idx), "sanity: the child is selected");
 
@@ -30013,8 +30283,10 @@
             .locate_pipeline_selection("acme/api", 102)
             .expect("the nested child row is still rendered for display");
         assert_eq!(sel, None, "precondition: #102 isn't independently tracked");
-        app.pipeline_sidebar.set_active_section(Some(section));
-        app.pipeline_sidebar.set_selected_path(section, Some(path));
+        app.pipeline_sidebar.active_section = Some(section);
+        if let Some(t) = app.pipeline_sidebar.tree_mut(section) {
+            t.selected_path = Some(path);
+        }
         app.pipeline_sel = app.selected_pipeline_index();
         assert_eq!(
             app.pipeline_sel, None,
@@ -30043,11 +30315,10 @@
              (None) — not snapped onto the unrelated open doc tab #200"
         );
         let section = app
-            .pipeline_sidebar
-            .active_section()
+            .pipeline_sidebar.active_section
             .expect("a state section is still active");
         assert!(
-            app.pipeline_sidebar.selected_path(section).is_some(),
+            app.pipeline_sidebar.tree(section).and_then(|t| t.selected_path.as_ref()).is_some(),
             "the nested child row itself stays visually selected"
         );
     }
@@ -33853,11 +34124,11 @@
     // case-insensitive behaviour end to end.
     //
     // #16: the finder itself now renders on quadraui's shipped `Palette`
-    // primitive (`DualModePaletteController`) instead of a hand-rolled
+    // primitive (`DualModePalette`) instead of a hand-rolled
     // `IssueFinder` state machine — its own cursor/selection/scroll
     // book-keeping (and the tests that exercised it directly, e.g. the old
     // `finder_selection_clamped_after_query_change`) are gone with it;
-    // `DualModePaletteController`'s own up/down-clamp behaviour is already
+    // `DualModePalette`'s own up/down-clamp behaviour is already
     // covered upstream (quadraui's `dual_mode_palette` tests). What remains
     // worth testing here is the app-specific glue: `finder_matches` (scoring
     // + `match_positions` positions) and `confirm_issue_finder`'s Board vs.
@@ -34112,7 +34383,7 @@
     }
 
     /// #16: opening the finder must seed it from every open issue (empty
-    /// query) — the `DualModePaletteController` replacing `IssueFinder`
+    /// query) — the `DualModePalette` replacing `IssueFinder`
     /// starts life with an explicit item list, unlike the old struct's
     /// implicit "recompute from `data.open_issues` every render" behaviour.
     #[test]
@@ -34557,7 +34828,9 @@
         // milestone — matches the single "No milestone" group rebuild_board_sidebar
         // creates for a single running issue).  After rebuild_board_sidebar the
         // active section is already 1 (repo-a); we just need the row path.
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
         // Switch to the Issue detail tab so render_content draws board_issue_body_list.
         app.board_detail_tab = BoardDetailTab::Issue;
 
@@ -34619,7 +34892,9 @@
 
         // Pre-select the issue in the sidebar (same path as
         // `tuidriver_board_issue_body_renders` above) and switch to Issue.
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
         app.board_detail_tab = BoardDetailTab::Issue;
 
         // Wrap in the full ShellAdapter → TestBackend driver.
@@ -34677,7 +34952,9 @@
                 synced_at: None,
                 state_reason: String::new(),
             });
-            app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+            if let Some(t) = app.board_sidebar.tree_mut(1) {
+                t.selected_path = Some(vec![0, 0]);
+            }
             app.board_detail_tab = BoardDetailTab::Issue;
             app
         };
@@ -34814,7 +35091,9 @@
         let mut app = make_app_with_assignments(assignments);
         // Pre-select the issue row (single milestone → single issue group,
         // same path shape as `tuidriver_board_issue_body_renders` above).
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
 
         let driver = driver_with_shell(app, CoordApp::shell_config(), 120, 40);
         let screen = driver.screen();
@@ -34864,7 +35143,9 @@
             state_reason: String::new(),
         });
         // Pre-select the issue row so the Issue tab has content to switch to.
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
 
         let mut driver = driver_with_shell(app, CoordApp::shell_config(), 120, 40);
 
@@ -35373,8 +35654,10 @@
         let mut app = make_app_with_assignments(assignments);
 
         // Select the board issue.
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
 
         // Set a pipeline selection that differs from the board issue.
         app.pipeline_issues = vec![PipelineIssue {
@@ -35450,8 +35733,10 @@
         // Section 0 = search form; section 1 = first repo (repo-a).
         // Board issue rows use 2-level paths: [milestone_idx, issue_idx].
         // (Extra elements are ignored, so vec![0, 0, 0] is equivalent to vec![0, 0].)
-        app.board_sidebar.set_active_section(Some(1));
-        app.board_sidebar.set_selected_path(1, Some(vec![0, 0]));
+        app.board_sidebar.active_section = Some(1);
+        if let Some(t) = app.board_sidebar.tree_mut(1) {
+            t.selected_path = Some(vec![0, 0]);
+        }
 
         // Also set a pipeline selection that differs from the board issue.
         app.pipeline_issues = vec![PipelineIssue {
@@ -36794,6 +37079,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         // Review for the fix — approved.
@@ -36875,6 +37164,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         };
 
         // The merge queue has the ORIGINAL work (different aid, same branch).
@@ -37033,6 +37326,10 @@
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
 
         // Model-level assertions on the plain `CoordApp` — `driver.app()`
@@ -41722,6 +42019,10 @@ Milestone tracking issue.
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         });
 
         assert!(app.maybe_bind_pending_milestone_chat());
@@ -49381,7 +49682,7 @@ Milestone tracking issue.
     /// (`tests/acceptance/ms-33/audit_1039.rs`) pins *absolute* 2025
     /// timestamps, and as wall-clock drifted past them `format_unix_time`
     /// grew an unbounded hour count: `9732h35m ago`, 12 cells wide. The Time
-    /// column is `ColumnWidth::Fixed(11.0)` (10 usable), so `draw_data_table`
+    /// column is `ColumnWidth::Native(11.0)` (10 usable), so `draw_data_table`
     /// clipped it to `9732h35m …` and the `ago` suffix vanished — a
     /// time-bomb failure of #1039 contract §4a that no commit introduced.
     ///
@@ -51241,11 +51542,18 @@ Milestone tracking issue.
     // through a black-box driver.
     fn audit_table_layout_for_test(overrides: Vec<Option<f32>>) -> (Rect, DataTableLayout) {
         let table = DataTable {
+            bordered: false,
             id: WidgetId::new("audit-list-test"),
             columns: CoordApp::audit_columns(),
             rows: Vec::new(),
             selected_idx: None,
             scroll_offset: 0,
+            selection_mode: SelectionMode::Single,
+            selected_indices: Vec::new(),
+            items_window: None,
+            scroll_px: None,
+            striped: false,
+            glyphs: None,
             sort: None,
             has_focus: false,
             show_scrollbar: true,
@@ -55628,7 +55936,7 @@ Milestone tracking issue.
         // `on_shell_event_ctx` forwards to (quadraui#1109's migration off
         // the deprecated one-argument `on_shell_event` — see its doc),
         // callable here with no shell in the loop.
-        app.route_panel_changed(&quadraui::AppShellEvent::PanelChanged {
+        app.route_panel_changed(&quadraui::ShellEvent::PanelChanged {
             panel_id: WidgetId::new("panel:usage"),
         });
         assert_eq!(
@@ -58261,7 +58569,7 @@ Milestone tracking issue.
             .nth(1)
             .expect("the Queue grid's DataTable literal must exist");
         let window = after_grid
-            .split("backend.draw_data_table(list_rect, &table, None)")
+            .split("draw_data_table(backend, list_rect, &table)")
             .next()
             .unwrap_or(after_grid);
         assert!(
@@ -62215,7 +62523,7 @@ Milestone tracking issue.
     // ── #16: Ctrl+P issue finder, rebuilt on quadraui's `Palette` ─────────
     //
     // Black-box coverage for the finder's migration off the hand-rolled
-    // `IssueFinder`/`render_issue_finder` onto `DualModePaletteController` —
+    // `IssueFinder`/`render_issue_finder` onto `DualModePalette` —
     // same "open, type to filter, Enter activates, Esc cancels" shape the
     // Ctrl+E doc-tab picker's own tests just above exercise, since both now
     // share the identical primitive.
@@ -62657,11 +62965,10 @@ Milestone tracking issue.
             "precondition: #42 (index 0) is the active document, selected"
         );
         let section = app
-            .pipeline_sidebar
-            .active_section()
+            .pipeline_sidebar.active_section
             .expect("precondition: a state section is active");
         assert!(
-            app.pipeline_sidebar.selected_path(section).is_some(),
+            app.pipeline_sidebar.tree(section).and_then(|t| t.selected_path.as_ref()).is_some(),
             "precondition: #42's row is selected before typing"
         );
 
@@ -62696,11 +63003,10 @@ Milestone tracking issue.
         );
 
         let section = app
-            .pipeline_sidebar
-            .active_section()
+            .pipeline_sidebar.active_section
             .expect("a state section is still active (#99 keeps it non-empty)");
         assert!(
-            app.pipeline_sidebar.selected_path(section).is_none(),
+            app.pipeline_sidebar.tree(section).and_then(|t| t.selected_path.as_ref()).is_none(),
             "#2452: no row may be selected — not #99's, not any other — \
              while the active tab's own issue is hidden by the filter"
         );
@@ -62749,11 +63055,10 @@ Milestone tracking issue.
         );
 
         let section = app
-            .pipeline_sidebar
-            .active_section()
+            .pipeline_sidebar.active_section
             .expect("a state section is still active");
         assert!(
-            app.pipeline_sidebar.selected_path(section).is_none(),
+            app.pipeline_sidebar.tree(section).and_then(|t| t.selected_path.as_ref()).is_none(),
             "#2452: #42 became the active tab but its row is filtered out — \
              the tree must show no selection, not the stale #99 row that \
              was selected before the close"
@@ -62910,9 +63215,9 @@ Milestone tracking issue.
             Some(42),
             "#2452 regression: unchanged default-select-first-row behaviour"
         );
-        let section = app.pipeline_sidebar.active_section().unwrap();
+        let section = app.pipeline_sidebar.active_section.unwrap();
         assert!(
-            app.pipeline_sidebar.selected_path(section).is_some(),
+            app.pipeline_sidebar.tree(section).and_then(|t| t.selected_path.as_ref()).is_some(),
             "#2452 regression: the default selection is a real row, not \
              the explicit no-selection state introduced for the \
              filtered-target case"
@@ -62930,7 +63235,7 @@ Milestone tracking issue.
             "running", 10, "repo-a", Some("work"),
         )]);
         assert!(
-            app.board_sidebar.active_section().is_some(),
+            app.board_sidebar.active_section.is_some(),
             "#2452 regression: a fresh paint still activates a section"
         );
         assert!(
@@ -62996,17 +63301,17 @@ Milestone tracking issue.
             .expect("claude-coordinator has a section");
 
         assert_eq!(
-            app.board_sidebar.active_section(),
+            app.board_sidebar.active_section,
             Some(b_idx + offset),
             "fix: reveal must move keyboard focus to the target repo B's \
              OWN section, not leave repo A's section focused"
         );
         assert!(
-            app.board_sidebar.selected_path(b_idx + offset).is_none(),
+            app.board_sidebar.tree(b_idx + offset).and_then(|t| t.selected_path.as_ref()).is_none(),
             "fix: repo B's section shows no selection since #7 is filtered out"
         );
         assert!(
-            app.board_sidebar.selected_path(a_idx + offset).is_some(),
+            app.board_sidebar.tree(a_idx + offset).and_then(|t| t.selected_path.as_ref()).is_some(),
             "fix: repo A's still-valid selection must survive a doc-tab \
              reveal for an unrelated repo B — the not-found fallback must \
              never clear a section other than the target's own"
@@ -63613,6 +63918,31 @@ Milestone tracking issue.
              be retracted, not applied on the way past:\n{}",
             driver.screen()
         );
+    }
+
+    /// At the narrowest split the Board ships (120 columns, `Ctrl-W v`), the
+    /// left pane's sub-tab bar still paints every sub-tab, `Terminal` last,
+    /// left of the pane divider. Each contract-painted sub-tab carries a
+    /// trailing `│` separator, so this is the width the bar runs out first.
+    #[test]
+    fn split_left_pane_sub_tab_bar_fits_every_sub_tab_at_120_columns() {
+        let driver = split_board_driver();
+        let col = divider_column(&driver);
+        let screen = driver.screen();
+        let row = screen
+            .lines()
+            .find(|line| {
+                let left: String = line.chars().take(col).collect();
+                left.contains("Board Chat")
+            })
+            .map(|line| line.chars().take(col).collect::<String>())
+            .unwrap_or_else(|| panic!("the left pane must paint its sub-tab bar:\n{screen}"));
+        for label in ["Board", "Issue", "Board Chat", "Terminal"] {
+            assert!(
+                row.contains(label),
+                "sub-tab `{label}` must fit left of the divider (column {col}): {row:?}\n{screen}"
+            );
+        }
     }
 
     /// §9 — the panel toolbar is panel-scoped: it spans the full width
@@ -64711,6 +65041,46 @@ Milestone tracking issue.
             "#2288 review: the single copy belongs to the FOCUSED (right) \
              pane — it must sit right of the divider at column {divider}, not \
              over the left pane's content (found at column {col}):\n{screen}"
+        );
+    }
+
+    /// The Board Chat tab's empty state paints its CTA bar and, under it,
+    /// the explanatory text list through `DrawsPrimitives::draw_primitive`.
+    /// Every row of that list must reach the screen, below the CTA bar.
+    #[test]
+    fn board_chat_empty_state_paints_cta_bar_and_explanation() {
+        use quadraui::tui::testing::driver_with_shell;
+
+        let mut app = doc_tab_app(DOC_TAB_BOARD_JSON);
+        app.open_board_doc_tab(("claude-coordinator".to_string(), 101), true);
+        app.board_detail_tab = BoardDetailTab::Chat;
+
+        let mut driver = driver_with_shell(app, CoordApp::shell_config(), 120, 40);
+        driver.set_double_click_folding(false);
+        driver.render();
+        let screen = driver.screen();
+
+        let (_, cta_y) = driver
+            .find("New Issue")
+            .unwrap_or_else(|| panic!("the CTA bar is painted:\n{screen}"));
+        for row in [
+            "Refine — explore ideas or discuss the codebase without",
+            "being tied to a specific issue.",
+            "New Issue — chat with an AI to draft a well-structured",
+            "issue body.  Press f when done to file it on GitHub.",
+        ] {
+            let (_, y) = driver
+                .find(row)
+                .unwrap_or_else(|| panic!("explanation row {row:?} is painted:\n{screen}"));
+            assert!(
+                y > cta_y,
+                "explanation row {row:?} sits below the CTA bar (row {cta_y}), \
+                 found at row {y}:\n{screen}"
+            );
+        }
+        assert!(
+            screen.contains("Repo: ") || screen.contains("Select a repo in the sidebar first."),
+            "the repo line is painted:\n{screen}"
         );
     }
 

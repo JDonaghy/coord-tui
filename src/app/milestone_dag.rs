@@ -522,6 +522,9 @@ impl CoordApp {
             items: vec![activity_item(&hint, Color::rgb(160, 160, 160))],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -541,7 +544,7 @@ impl CoordApp {
     pub(crate) fn render_milestone_dag_panel(&self, backend: &mut dyn Backend, rect: Rect, _lh: f32) {
         let views = self.milestone_dag_views();
         if views.is_empty() {
-            backend.draw_list(
+            draw_list_view(backend, 
                 rect,
                 &plain_list(
                     "milestonedag-empty",
@@ -611,7 +614,7 @@ impl CoordApp {
         }
 
         let total = items.len();
-        backend.draw_list(
+        draw_list_view(backend, 
             rect,
             &ListView {
                 id: WidgetId::new("milestonedag-list"),
@@ -619,6 +622,9 @@ impl CoordApp {
                 items,
                 selected_idx,
                 scroll_offset: 0,
+                items_window: None,
+                scroll_px: None,
+                striped: false,
                 has_focus: true,
                 bordered: true,
                 h_scroll: 0,
@@ -1445,6 +1451,10 @@ mod pure_tests {
             premise_rechecked_at: None,
             premise_rechecked_reason: None,
             test_confirmation: None,
+            review_scoped_work_id: None,
+            mode: None,
+            mode_degraded_reason: None,
+            phases_json: None,
         }
     }
 

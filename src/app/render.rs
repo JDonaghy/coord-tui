@@ -50,11 +50,21 @@ impl ShellApp for CoordApp {
     /// glyph already occupies exactly one terminal cell there).
     fn setup(&mut self, backend: &mut dyn Backend) {
         backend.set_theme(self.active_theme.clone());
+        // The status bar's cell-grid look: no reserved gap between the left
+        // and right groups and a hard clip rather than `…`, so a left text
+        // that fits (`⚠ coordinator.yml not found`) is never cut. Pixel
+        // backends ignore both settings.
+        backend.set_style(
+            backend
+                .style()
+                .with_status_bar_cell_gap(0.0)
+                .with_status_bar_cell_overflow(quadraui::CellOverflow::Clip),
+        );
         backend.set_editor_font(EDITOR_FONT_FAMILY, EDITOR_FONT_SIZE_PT);
         backend.set_ui_font(&format!("{EDITOR_FONT_FAMILY} {EDITOR_FONT_SIZE_PT}"));
     }
 
-    fn render_content(&self, backend: &mut dyn Backend, layout: &AppShellLayout) {
+    fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
         // Push the active theme to the backend at the start of every frame.
         // This ensures (a) content is always painted with the user's chosen
         // palette, and (b) the shell chrome (drawn by ShellAdapter *before*
@@ -77,11 +87,7 @@ impl ShellApp for CoordApp {
 
         // ── Status bar ────────────────────────────────────────────────
         if let Some(sb_bounds) = layout.status_bar_bounds {
-            backend.draw_status_bar_interactive(
-                sb_bounds,
-                &self.status_bar(),
-                &InteractionState::new(),
-            );
+            backend.draw_dyn(sb_bounds, &self.status_bar(), &InteractionState::new());
         }
 
         // ── Sidebar: list content (sidebar system / machines) ────────
@@ -94,28 +100,33 @@ impl ShellApp for CoordApp {
             // dispatch routes through `SidebarPanelLayout::hit_test` so the
             // off-by-one math we had to maintain by hand is gone.
             let panel = self.build_sidebar_action_panel(lh);
-            let panel_layout = backend.draw_sidebar_panel_interactive(
-                full_sidebar_rect,
-                &panel,
-                &InteractionState::from_parts(
-                    self.sidebar_action_bar_hover.hovered_id().cloned(),
-                    None,
-                ),
-            );
+            let panel_layout = backend.layout_primitive(full_sidebar_rect, &panel);
+            let hover = match &panel.toolbar {
+                Some(bar) => {
+                    toolbar_hover(&panel.id, bar, self.sidebar_action_bar_hover.hovered_id())
+                }
+                None => InteractionState::new(),
+            };
+            backend.draw_dyn(full_sidebar_rect, &panel, &hover);
             let sidebar_rect = panel_layout.content_bounds;
             match self.active_view {
                 SidebarView::Board => {
                     // #2282 (ms-65 §2f): stash the tree's painted geometry and
-                    // the backend's own MSV header metric so reveal-on-activate
+                    // the painted section-header height so reveal-on-activate
                     // — which runs on the event path, with no `Backend` handle
                     // — can compute a row's panel offset. Same render-then-act
                     // discipline as `last_main_visible_rows` above.
+                    let layout = draw_sidebar(
+                        backend,
+                        sidebar_rect,
+                        &self.board_sidebar,
+                        &self.board_sidebar_state,
+                    );
                     self.last_sidebar_geom
-                        .set(Some((sidebar_rect, lh, backend.msv_metrics().header_size)));
-                    self.board_sidebar.render(backend, sidebar_rect);
+                        .set(Some((sidebar_rect, lh, sidebar_header_size(&layout))));
                 }
                 SidebarView::Machines => {
-                    backend.draw_list(sidebar_rect, &self.machines_list(true));
+                    draw_list_view(backend, sidebar_rect, &self.machines_list(true));
                 }
                 SidebarView::Pipeline => {
                     // #2452: stash the tree's painted geometry the same way
@@ -123,16 +134,21 @@ impl ShellApp for CoordApp {
                     // into_view` runs on the event path (no `Backend`
                     // handle), so this render-then-act stash is its only
                     // source for the metrics its scroll-offset math needs.
+                    let layout = draw_sidebar(
+                        backend,
+                        sidebar_rect,
+                        &self.pipeline_sidebar,
+                        &self.pipeline_sidebar_state,
+                    );
                     self.last_pipeline_sidebar_geom
-                        .set(Some((sidebar_rect, lh, backend.msv_metrics().header_size)));
-                    self.pipeline_sidebar.render(backend, sidebar_rect);
+                        .set(Some((sidebar_rect, lh, sidebar_header_size(&layout))));
                 }
                 SidebarView::Settings => {
                     // #237: settings is one full-width form — no category
                     // nav.  Render an empty placeholder list so the sidebar
                     // slot keeps a header (consistent with other views)
                     // without offering a misleading affordance.
-                    backend.draw_list(sidebar_rect, &self.settings_sidebar_placeholder());
+                    draw_list_view(backend, sidebar_rect, &self.settings_sidebar_placeholder());
                 }
                 SidebarView::Terminal => {
                     // #953: left-pane machine-grouped tree of open
@@ -141,19 +157,19 @@ impl ShellApp for CoordApp {
                     // above this tree, see `build_sidebar_action_panel`) —
                     // kill is still a follow-up. The main area remains a
                     // single PTY surface.
-                    backend.draw_tree(sidebar_rect, &self.terminal_tree_view());
+                    draw_sidebar_tree(backend, sidebar_rect, self.terminal_tree_view());
                 }
                 // #638: Kanban sidebar is a placeholder — all content is in the main panel.
                 SidebarView::Kanban => {
-                    backend.draw_list(sidebar_rect, &self.kanban_sidebar_placeholder());
+                    draw_list_view(backend, sidebar_rect, &self.kanban_sidebar_placeholder());
                 }
                 // #737: Merge Queue sidebar — entry count + attention indicator.
                 SidebarView::MergeQueue => {
-                    backend.draw_list(sidebar_rect, &self.merge_queue_sidebar());
+                    draw_list_view(backend, sidebar_rect, &self.merge_queue_sidebar());
                 }
                 // #771: Milestone DAG sidebar — milestone-with-work-order list.
                 SidebarView::MilestoneDag => {
-                    backend.draw_list(sidebar_rect, &self.milestone_dag_sidebar());
+                    draw_list_view(backend, sidebar_rect, &self.milestone_dag_sidebar());
                 }
                 // #1121: Plans sidebar — repo->plan tree (All repos + one
                 // node per configured repo, expandable to milestones), same
@@ -161,16 +177,16 @@ impl ShellApp for CoordApp {
                 // Sessions trees. Was a static plan-count `ListView`
                 // placeholder (#975) before this.
                 SidebarView::Plans => {
-                    backend.draw_tree(sidebar_rect, &self.plans_tree_view());
+                    draw_sidebar_tree(backend, sidebar_rect, self.plans_tree_view());
                 }
                 // #1032: Sessions sidebar — machine → repo → session tree,
                 // same raw-`TreeView` pattern as the #953 Terminal tree.
                 SidebarView::Sessions => {
-                    backend.draw_tree(sidebar_rect, &self.sessions_tree_view());
+                    draw_sidebar_tree(backend, sidebar_rect, self.sessions_tree_view());
                 }
                 // #1039: Audit sidebar — entry count + "N recent" badge.
                 SidebarView::Audit => {
-                    backend.draw_list(sidebar_rect, &self.audit_sidebar());
+                    draw_list_view(backend, sidebar_rect, &self.audit_sidebar());
                 }
                 // #1911: Reports sidebar — one collapsible section per
                 // catalogue entry (parameters + Run), moved here from the
@@ -182,13 +198,13 @@ impl ShellApp for CoordApp {
                 // (running / waiting / blocked / held). The grid itself
                 // lives in the main panel.
                 SidebarView::Queue => {
-                    backend.draw_list(sidebar_rect, &self.queue_sidebar());
+                    draw_list_view(backend, sidebar_rect, &self.queue_sidebar());
                 }
                 // #2532: Approved work items sidebar — the aggregate
                 // reading ("N ready to pull" + the conditional "missing a
                 // repo mapping" warning line, contract §3b).
                 SidebarView::Approved => {
-                    backend.draw_list(sidebar_rect, &self.approved_sidebar());
+                    draw_list_view(backend, sidebar_rect, &self.approved_sidebar());
                 }
             }
         }
@@ -204,19 +220,18 @@ impl ShellApp for CoordApp {
             // #272: same SidebarPanel composition for the main-panel
             // toolbar so the tab bar below doesn't have to coordinate
             // its own slot carving.
+            let hover = toolbar_hover(
+                &WidgetId::new("panel-toolbar"),
+                &toolbar,
+                self.panel_toolbar_hover.hovered_id(),
+            );
             let panel = SidebarPanel {
                 id: WidgetId::new("panel-toolbar"),
                 toolbar: Some(toolbar),
                 toolbar_height: Some(self.toolbar_height(lh)),
             };
-            let panel_layout = backend.draw_sidebar_panel_interactive(
-                full_m,
-                &panel,
-                &InteractionState::from_parts(
-                    self.panel_toolbar_hover.hovered_id().cloned(),
-                    None,
-                ),
-            );
+            let panel_layout = backend.layout_primitive(full_m, &panel);
+            backend.draw_dyn(full_m, &panel, &hover);
             panel_layout.content_bounds
         } else {
             full_m
@@ -239,14 +254,13 @@ impl ShellApp for CoordApp {
                 // non-split case".
                 let panes = self.board_panes();
                 let tree = panes.split_tree(PanelScope::Board);
-                let split_layout = backend.split_tree_layout(m, &tree);
-                self.paint_board_pane_dividers(backend, &split_layout);
+                let split_layout = backend.layout_primitive(m, &tree);
                 let leaves: Vec<Rect> = split_layout
                     .leaves
                     .iter()
                     .map(|(_, rect)| *rect)
                     .collect();
-                *self.board_split_layout.borrow_mut() = Some(split_layout);
+                *self.board_split_layout.borrow_mut() = Some(split_layout.clone());
                 // #2288: a pane that no longer exists must not leave its
                 // Issue wrap width behind for whatever pane later recycles
                 // its index.
@@ -255,6 +269,11 @@ impl ShellApp for CoordApp {
                     self.render_pane.set(Some(pane_idx));
                     self.render_board_pane(backend, pane_rect, lh);
                 }
+                // Dividers paint after the panes: a leaf rect ending on a
+                // half cell (`x + width` = 79.5) rounds out to cover the
+                // divider's own column, and the pane's tab bar fills its
+                // whole rect, so a divider painted first is painted over.
+                self.paint_board_pane_dividers(backend, &split_layout);
                 // Back to "the focused pane" the moment the paint is over —
                 // every event handler must see the focused pane, never
                 // whichever one happened to be painted last.
@@ -272,22 +291,23 @@ impl ShellApp for CoordApp {
                 let detail_h = (m.height - chart_h).max(0.0);
                 let detail_rect = Rect::new(m.x, m.y, m.width, detail_h);
                 let chart_rect = Rect::new(m.x, m.y + detail_h, m.width, chart_h);
-                backend.draw_list(detail_rect, &self.machine_detail_list());
+                draw_list_view(backend, detail_rect, &self.machine_detail_list());
                 self.render_machine_sparklines(backend, chart_rect, lh);
             }
             SidebarView::Settings => {
-                // Build form for the current category and render via
-                // FormController (handles scrollbar + layout).
-                let form = self.build_settings_form();
-                let mut fc = self.settings_form.borrow_mut();
-                fc.set_form(form);
-                fc.render_and_cache(backend, m);
+                // Build the form for the current category and paint it as
+                // a `ScrolledForm` (the form plus its scrollbar).
+                ScrolledForm::new(self.build_settings_form()).draw(
+                    &self.settings_form_state.borrow(),
+                    backend,
+                    m,
+                );
             }
             SidebarView::Pipeline => {
                 // Watch overlay takes over the entire main panel when active —
                 // tabs, pipeline view, meta line all hidden while watching.
                 if self.pipeline_sel.is_none() && self.pipeline_issues.is_empty() {
-                    backend.draw_list(m, &self.pipeline_placeholder_list());
+                    draw_list_view(backend, m, &self.pipeline_placeholder_list());
                 } else {
                     // #2284 (ms-65 §3a): Pipeline's `panel_toolbar()` returns
                     // `None` — `m` above is the untouched `full_m` — so the
@@ -300,18 +320,14 @@ impl ShellApp for CoordApp {
                     // zero-tab baseline.
                     let tab_h = detail_tab_bar_height(lh);
                     let m = match self.pipeline_doc_tab_strip(m.width) {
-                        Some(strip) => {
+                        Some(mut strip) => {
                             let strip_rect = Rect::new(m.x, m.y, m.width, tab_h);
                             // #7: `_with_chrome` so §2c's `[`/`]` encloses the
                             // rasteriser's own `×` (quadraui#631). The click
                             // path asks for the SAME chrome via
                             // `doc_tab_chrome` — see `resolve_tab_bar_click`.
-                            backend.draw_tab_bar_with_chrome(
-                                strip_rect,
-                                &strip,
-                                None,
-                                &doc_tab_chrome(),
-                            );
+                            strip.chrome = doc_tab_chrome();
+                            backend.draw_dyn(strip_rect, &strip, &InteractionState::new());
                             Rect::new(m.x, m.y + tab_h, m.width, (m.height - tab_h).max(0.0))
                         }
                         None => m,
@@ -319,26 +335,14 @@ impl ShellApp for CoordApp {
                     // Tab bar.  `#464`: route through `detail_tab_bar_height`
                     // so the painted top of the content rect lines up with
                     // the hit-test origin in the TUI backend.
-                    let mut tab_bar = self.pipeline_detail_tab_bar();
+                    // #605: on a narrow width (six tabs overflow a small
+                    // screen) the bar's own layout scrolls the ACTIVE tab
+                    // into view; the click hit-test resolves the same layout.
+                    let tab_bar = self.pipeline_detail_tab_bar();
                     let tab_rect = Rect::new(m.x, m.y, m.width, tab_h);
                     let content_rect =
                         Rect::new(m.x, m.y + tab_h, m.width, (m.height - tab_h).max(0.0));
-                    // #605: scroll the tab bar so the ACTIVE tab is visible on a
-                    // narrow width (7 tabs overflow a small screen). The TUI
-                    // painter renders from `scroll_offset` verbatim, so resolve
-                    // the offset that keeps the active tab on-screen before
-                    // drawing. The click hit-test below derives the same offset.
-                    // `Backend::tab_bar_layout` only returns the deprecated
-                    // `TabBarHits`; no `Backend` method returns the
-                    // replacement `TabBarLayout` yet, so this can't migrate
-                    // from here. See quadraui#823 and
-                    // `quadraui/src/backend.rs:1456`.
-                    #[allow(deprecated)]
-                    {
-                        tab_bar.scroll_offset =
-                            backend.tab_bar_layout(tab_rect, &tab_bar).correct_scroll_offset;
-                    }
-                    backend.draw_tab_bar(tab_rect, &tab_bar, None);
+                    backend.draw_dyn(tab_rect, &tab_bar, &InteractionState::new());
 
                     // #818: helper — draw the compact read-only stage strip
                     // pinned at the top of every non-Overview tab.  Returns
@@ -352,7 +356,7 @@ impl ShellApp for CoordApp {
                         };
                         let strip_rect = pipeline_detail_pv_rect_strip(cr, lh);
                         let render_view = pipeline_view_for_render(&pv);
-                        backend.draw_pipeline_view(strip_rect, &render_view);
+                        let _ = draw_unhovered(backend, strip_rect, &render_view);
                         Rect::new(
                             cr.x,
                             cr.y + strip_rect.height,
@@ -393,20 +397,21 @@ impl ShellApp for CoordApp {
                                 (content_rect.height - bar_h - pv_rect.height).max(0.0),
                             );
                             if let Some(toolbar) = action_toolbar {
-                                backend.draw_toolbar_interactive(
-                                    bar_rect,
+                                let hover = toolbar_hover(
+                                    &toolbar.id,
                                     &toolbar,
-                                    &InteractionState::from_parts(
-                                        self.pipeline_action_bar_hover.hovered_id().cloned(),
-                                        None,
-                                    ),
+                                    self.pipeline_action_bar_hover.hovered_id(),
                                 );
+                                backend.draw_dyn(bar_rect, &toolbar, &hover);
                             }
                             if let Some(view) = self.build_pipeline_widget() {
-                                backend
-                                    .draw_pipeline_view(pv_rect, &pipeline_view_for_render(&view));
+                                let _ = draw_unhovered(
+                                    backend,
+                                    pv_rect,
+                                    &pipeline_view_for_render(&view),
+                                );
                             } else {
-                                backend.draw_list(pv_rect, &self.pipeline_placeholder_list());
+                                draw_list_view(backend, pv_rect, &self.pipeline_placeholder_list());
                             }
                             // #55: stash content width so stage_content_review /
                             // stage_content_test / stage_content_plan can
@@ -425,7 +430,7 @@ impl ShellApp for CoordApp {
                             // merge-block reason all land here, and until now
                             // nothing on this pane was selectable.
                             let tab_body_list = self.pipeline_tab_body_list();
-                            backend.draw_list(meta_rect, &tab_body_list);
+                            draw_list_view(backend, meta_rect, &tab_body_list);
                             register_list_text(backend, "pipeline-tab-body", meta_rect, &tab_body_list);
                         }
                         PipelineDetailTab::Issue => {
@@ -438,7 +443,7 @@ impl ShellApp for CoordApp {
                             self.last_issue_panel_cols
                                 .set((body_rect.width / backend.char_width().max(1.0)) as usize);
                             let issue_body_list = self.pipeline_issue_body_list();
-                            backend.draw_list(body_rect, &issue_body_list);
+                            draw_list_view(backend, body_rect, &issue_body_list);
                             // #79: issue body carries the raw GitHub issue
                             // text — ids, URLs, commands the operator needs
                             // to copy out. Id matches `pipeline_issue_body_list`'s
@@ -508,13 +513,13 @@ impl ShellApp for CoordApp {
                                     visible as f32,
                                     1.0,
                                 );
-                                backend.draw_scrollbar(sb_track, &vsb);
+                                let _ = draw_unhovered(backend, sb_track, &vsb);
                                 Some(vsb)
                             } else {
                                 None
                             };
 
-                            backend.draw_list(list_rect, &log_list);
+                            draw_list_view(backend, list_rect, &log_list);
                             // #312/#79: register as a selectable TextRegion so
                             // the quadraui runtime handles click-drag line
                             // selection and Ctrl-C copy (OSC52 + arboard)
@@ -530,7 +535,7 @@ impl ShellApp for CoordApp {
                             // #558/#876: session-history summary sourced from
                             // the in-memory board.
                             let summary_list = self.pipeline_summary_list();
-                            backend.draw_list(summary_body, &summary_list);
+                            draw_list_view(backend, summary_body, &summary_list);
                             // #79: session-history rows carry assignment ids
                             // and machine hostnames the operator needs to copy.
                             register_list_text(backend, "pipeline-summary", summary_body, &summary_list);
@@ -599,7 +604,7 @@ impl ShellApp for CoordApp {
                         None
                     };
                     let snapshot = sess.to_terminal(WidgetId::new("coord-terminal:0"), sb);
-                    backend.draw_terminal(term_rect, &snapshot);
+                    backend.draw_dyn(term_rect, &snapshot, &InteractionState::new());
                 } else {
                     // No session yet — show a one-line placeholder.  The
                     // first `tick` after this render will spawn/attach it.
@@ -639,7 +644,7 @@ impl ShellApp for CoordApp {
                             Color::rgb(180, 180, 180)
                         },
                     );
-                    backend.draw_list(
+                    draw_list_view(backend, 
                         term_rect,
                         &ListView {
                             id: WidgetId::new("terminal-placeholder"),
@@ -647,6 +652,9 @@ impl ShellApp for CoordApp {
                             items: vec![item],
                             selected_idx: 0,
                             scroll_offset: 0,
+                            items_window: None,
+                            scroll_px: None,
+                            striped: false,
                             has_focus: false,
                             bordered: false,
                             h_scroll: 0,
@@ -657,11 +665,11 @@ impl ShellApp for CoordApp {
                 }
                 // #790: paint the hint strip last so it sits below the
                 // terminal content.
-                backend.draw_list(hint_rect, &self.terminal_copy_hint_list());
+                draw_list_view(backend, hint_rect, &self.terminal_copy_hint_list());
             }
             // #638: Kanban view — render the Board widget into the full main rect.
             SidebarView::Kanban => {
-                let layout = backend.draw_board(m, &self.kanban_model);
+                let layout = draw_unhovered(backend, m, &self.kanban_model);
                 *self.kanban_layout.borrow_mut() = Some(layout);
             }
             // #737: Merge Queue panel — render the entry list in the main area.
@@ -681,7 +689,7 @@ impl ShellApp for CoordApp {
             // leaf (assignment id, issue/repo, machine, type, status).
             SidebarView::Sessions => {
                 let sessions_detail = self.sessions_detail_list();
-                backend.draw_list(m, &sessions_detail);
+                draw_list_view(backend, m, &sessions_detail);
                 // #79: assignment ids and machine hostnames here need to be
                 // copyable without retyping.
                 register_list_text(backend, "sessions-detail", m, &sessions_detail);
@@ -716,7 +724,7 @@ impl ShellApp for CoordApp {
         let chat_is_board = self.chat_is_board_chat();
         if let Some(ref chat) = self.inject_chat {
             if !chat_is_refinement && !chat_is_board {
-                backend.draw_list(
+                draw_list_view(backend, 
                     m,
                     &ListView {
                         id: WidgetId::new("chat-backing"),
@@ -724,6 +732,9 @@ impl ShellApp for CoordApp {
                         items: Vec::new(),
                         selected_idx: 0,
                         scroll_offset: 0,
+                        items_window: None,
+                        scroll_px: None,
+                        striped: false,
                         has_focus: false,
                         bordered: true,
                         h_scroll: 0,
@@ -736,7 +747,7 @@ impl ShellApp for CoordApp {
                 // the live overlay width — see `last_chat_panel_cols`'s doc
                 // comment for why "approximately" is fine here.
                 self.last_chat_panel_cols.set(m.width as usize);
-                chat.render(backend, m);
+                chat.draw(backend, m);
             }
         }
 
@@ -750,7 +761,7 @@ impl ShellApp for CoordApp {
 
         // ── Toast overlay (bottom-right of main content) ────────────────
         if let Some(stack) = self.toast_stack() {
-            backend.draw_toast_overlay(layout.main_content_bounds, &stack);
+            backend.draw_dyn(layout.main_content_bounds, &stack, &InteractionState::new());
         }
 
         // ── #259: open context menu (above everything except dialogs) ───
@@ -832,7 +843,7 @@ impl ShellApp for CoordApp {
     /// Sync `active_view` when the shell switches panels via activity bar click.
     ///
     /// §2 (#782): Settings lives in `with_bottom_items`, so clicking it
-    /// fires `AppShellEvent::BottomItemClicked { id }` rather than
+    /// fires `ShellEvent::BottomItemClicked { id }` rather than
     /// `PanelChanged`.  Both variants are handled here.
     ///
     /// quadraui#1109: this overrides `on_shell_event_ctx` (the
@@ -842,7 +853,7 @@ impl ShellApp for CoordApp {
     /// shell-state mutations. The routing logic itself lives in
     /// `route_panel_changed` so it stays reachable from tests without a
     /// live `ShellContext` (only `ShellAdapter` can construct one).
-    fn on_shell_event_ctx(&mut self, event: &AppShellEvent, _ctx: &ShellContext) {
+    fn on_shell_event_ctx(&mut self, event: &ShellEvent, _ctx: &ShellContext) {
         self.route_panel_changed(event);
     }
 
@@ -932,7 +943,7 @@ impl ShellApp for CoordApp {
                             self.last_chat_panel_cols.get().max(40),
                         );
                         if let Some(ref mut chat) = self.inject_chat {
-                            chat.set_transcript(transcript);
+                            chat.chat.transcript = transcript;
                         }
                         self.chat_transcript_cache_key = Some(key);
                         // Activity stamp drives the busy indicator below.
@@ -1003,7 +1014,7 @@ impl ShellApp for CoordApp {
                         } else {
                             format!("  {} → #{}{}", label, issue_number, suffix)
                         };
-                        chat.set_status(StyledText::plain(target));
+                        chat.chat.status = StyledText::plain(target);
                     }
                 }
             }
@@ -1017,7 +1028,7 @@ impl ShellApp for CoordApp {
                 .map(|t| t.elapsed() < std::time::Duration::from_secs(2))
                 .unwrap_or(false);
             if let Some(ref mut chat) = self.inject_chat {
-                chat.set_busy(busy);
+                chat.chat.busy = busy;
             }
             if busy {
                 self.chat_spinner_throttle = self.chat_spinner_throttle.wrapping_add(1);
@@ -1595,9 +1606,15 @@ pub(crate) fn pipeline_view_for_render(view: &QuiPipelineView) -> QuiPipelineVie
 /// #303: Height of the pipeline button bar strip above the stage row when
 /// any stage has a dispatchable action.  Zero when the bar is empty (no
 /// vertical space stolen from the stage row in that case).
+///
+/// Rounded for the same reason as `detail_tab_bar_height` (#464): the
+/// stage row below it starts where the bar ends, and on a cell grid the
+/// `PipelineView` paints its boxes on whole cells while its click geometry
+/// keeps the rect it was handed — a half-cell origin would put every
+/// box's painted bottom row outside its own hit region.
 pub(crate) fn pipeline_action_bar_height(has_button: bool, lh: f32) -> f32 {
     if has_button {
-        lh * 1.5
+        (lh * 1.5).round()
     } else {
         0.0
     }
@@ -1752,6 +1769,9 @@ pub(crate) fn issue_body_list(
         items,
         selected_idx: 0,
         scroll_offset,
+        items_window: None,
+        scroll_px: None,
+        striped: false,
         has_focus: false,
         bordered: false,
         h_scroll: 0,
@@ -1805,12 +1825,12 @@ impl CoordApp {
     /// can drive it directly with no `ShellContext` in hand (only
     /// `ShellAdapter` can construct one; see
     /// `legacy_panel_usage_id_lands_on_reports_not_a_dead_view`).
-    pub(crate) fn route_panel_changed(&mut self, event: &AppShellEvent) {
+    pub(crate) fn route_panel_changed(&mut self, event: &ShellEvent) {
         // §3 (#782): any activity-bar navigation resets keyboard focus back
         // to Sidebar so Ctrl-W h/l starts from a known state.
         let panel_id_str = match event {
-            AppShellEvent::PanelChanged { panel_id } => panel_id.as_str(),
-            AppShellEvent::BottomItemClicked { id } => id.as_str(),
+            ShellEvent::PanelChanged { panel_id } => panel_id.as_str(),
+            ShellEvent::BottomItemClicked { id } => id.as_str(),
             _ => return,
         };
         self.focused_region = FocusedRegion::Sidebar;
@@ -1883,9 +1903,7 @@ impl CoordApp {
         // an explicit "leave this view" choice (same reasoning as the
         // `terminal_return_view` clear above), so close them rather than
         // let them silently bleed into the newly-active view's screen.
-        if self.help_overlay.is_open() {
-            self.help_overlay.close();
-        }
+        self.help_overlay.apply(HelpOverlayAction::Closed);
         self.command_palette = None;
     }
 
@@ -1986,6 +2004,9 @@ impl CoordApp {
             items: vec![activity_item(&msg, color)],
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -2051,6 +2072,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -2093,6 +2117,7 @@ impl CoordApp {
                     })
                     .collect(),
                 scroll_offset: 0,
+                items_window: None,
                 // The divider is exactly as tall as its rect, so there is
                 // nothing to scroll — but `auto_scroll` defaults to `true`
                 // and would let the rasteriser re-pin the view, so it is
@@ -2103,7 +2128,7 @@ impl CoordApp {
                 title: None,
                 show_scrollbar: false,
             };
-            backend.draw_text_display(
+            backend.draw_dyn(
                 Rect::new(
                     div.cell_position() as f32,
                     div.cross_start,
@@ -2111,6 +2136,7 @@ impl CoordApp {
                     div.cross_size,
                 ),
                 &display,
+                &InteractionState::new(),
             );
         }
     }
@@ -2145,13 +2171,14 @@ impl CoordApp {
         // `TabBar` from the exact same call so a click column can
         // never disagree with what got painted here.
         let m = match self.board_doc_tab_strip(rect.width) {
-            Some(strip) => {
+            Some(mut strip) => {
                 let strip_rect = Rect::new(rect.x, rect.y, rect.width, tab_h);
                 // #7: `_with_chrome` so §2c's `[`/`]` encloses the rasteriser's
                 // own §2d `×` (quadraui#631) instead of the app baking both
                 // into `TabItem::label`. The click path resolves against the
                 // SAME chrome — `events.rs::resolve_tab_bar_click`.
-                backend.draw_tab_bar_with_chrome(strip_rect, &strip, None, &doc_tab_chrome());
+                strip.chrome = doc_tab_chrome();
+                backend.draw_dyn(strip_rect, &strip, &InteractionState::new());
                 Rect::new(
                     rect.x,
                     rect.y + tab_h,
@@ -2166,10 +2193,10 @@ impl CoordApp {
         let tab_bar = self.board_detail_tab_bar();
         let tab_rect = Rect::new(m.x, m.y, m.width, tab_h);
         let content_rect = Rect::new(m.x, m.y + tab_h, m.width, (m.height - tab_h).max(0.0));
-        backend.draw_tab_bar(tab_rect, &tab_bar, None);
+        backend.draw_dyn(tab_rect, &tab_bar, &InteractionState::new());
         match self.board_pane_detail_tab() {
             BoardDetailTab::Board => {
-                backend.draw_list(content_rect, &self.detail_list());
+                draw_list_view(backend, content_rect, &self.detail_list());
             }
             BoardDetailTab::Issue => {
                 // #669: stash content width so board_issue_body_list can
@@ -2189,7 +2216,7 @@ impl CoordApp {
                 self.stash_board_pane_issue_cols(
                     (content_rect.width / backend.char_width().max(1.0)) as usize,
                 );
-                backend.draw_list(content_rect, &self.board_issue_body_list());
+                draw_list_view(backend, content_rect, &self.board_issue_body_list());
             }
             // #316: Chat tab — empty state CTA or live board chat.
             BoardDetailTab::Chat => {
@@ -2299,6 +2326,9 @@ impl CoordApp {
             })
             .collect();
         Some(TabBar {
+            chrome: Default::default(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("board-doc-tabs"),
             tabs,
             right_segments: Vec::new(),
@@ -2345,9 +2375,8 @@ impl CoordApp {
     /// `TabBar::layout` (the primitive) DOES compute `scroll_left`/
     /// `scroll_right` authoritatively given a nonzero `scroll_arrow_width` —
     /// that's the part reused below, not reimplemented. But nothing
-    /// downstream paints the glyph for TUI: `TuiBackend::draw_tab_bar` /
-    /// `tab_bar_layout` hardcode `scroll_arrow_width: 0.0` ("no scroll
-    /// arrows in TUI") and simply honour whatever `scroll_offset` the
+    /// downstream paints the glyph for TUI: quadraui's cell `TabBar` layout
+    /// hardcodes `scroll_arrow_width: 0.0` ("no scroll arrows in TUI") and simply honour whatever `scroll_offset` the
     /// caller supplies. So this bakes `‹`/`›` into the boundary visible
     /// tab's label.
     ///
@@ -2355,7 +2384,7 @@ impl CoordApp {
     /// to ride along in `TabItem::label` for a related-but-different reason
     /// (quadraui could not put `]` to the right of `×`; quadraui#631 fixed
     /// that). These two markers are **not** fixable the same way: there is no
-    /// `TabFrame` for them, `TabBarHits` reports no arrow geometry, and every
+    /// `TabFrame` for them, the resolved layout carries no arrow geometry, and every
     /// backend's own `scroll_left`/`scroll_right` rects stay `None` while
     /// `scroll_arrow_width` is zero — which it is, hardcoded, in TUI. Baked
     /// label text is still the only way to paint them.
@@ -2441,6 +2470,9 @@ impl CoordApp {
             })
             .collect();
         Some(TabBar {
+            chrome: Default::default(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("pipeline-doc-tabs"),
             tabs,
             right_segments: Vec::new(),
@@ -2480,7 +2512,7 @@ impl CoordApp {
     /// a character) and meaningless for GTK, where `width` is a pixel count:
     /// a 418 px strip is read as 418 columns, so the layout concludes that
     /// every tab fits, leaves `scroll_offset` at 0, and bakes no marker —
-    /// while GTK's own Pango-measured `draw_tab_bar` clips the tabs that
+    /// while GTK's own Pango-measured `TabBar` paint clips the tabs that
     /// really do overflow. Observed on #24's parity walk: with two documents
     /// open at 140×40, the GTK strip painted tab 0 and silently dropped tab
     /// 1, *which was the active document*, with no `›` to hint at it. The
@@ -2490,7 +2522,7 @@ impl CoordApp {
     ///
     /// Not fixed in #24 because doing it properly needs the labels measured
     /// in the backend's unit here, and the only handle quadraui exposes
-    /// (`Backend::tab_bar_layout`'s `correct_scroll_offset`) resolves the
+    /// (`TabBarPrimitiveLayout::corrected_scroll_offset`) resolves the
     /// offset with **no scroll-arrow reservation**, unlike the
     /// `scroll_arrow_width: 1.0` this call relies on to keep the baked
     /// marker from crowding its own tab out. Adopting it would therefore
@@ -2605,6 +2637,9 @@ impl CoordApp {
             self.detail_terminal_sessions.contains_key(&(slug, num))
         });
         TabBar {
+            chrome: sub_tab_chrome(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("board-detail-tabs"),
             tabs: vec![
                 TabItem {
@@ -2813,6 +2848,9 @@ impl CoordApp {
         // Refinement removed.  Order: Overview / Issue / Log / Summary /
         // Terminal, plus #2405's Completed grid pinned last.
         TabBar {
+            chrome: sub_tab_chrome(),
+            glyphs: Default::default(),
+            icons: Vec::new(),
             id: WidgetId::new("pipeline-detail-tabs"),
             tabs: vec![
                 TabItem {
@@ -2979,6 +3017,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: 0,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -3133,6 +3174,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: self.pipeline_stage_content_scroll,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll: 0,
@@ -4752,6 +4796,9 @@ impl CoordApp {
             items,
             selected_idx: 0,
             scroll_offset: scroll,
+            items_window: None,
+            scroll_px: None,
+            striped: false,
             has_focus: false,
             bordered: false,
             h_scroll,
@@ -4879,4 +4926,14 @@ pub(crate) fn log_source_label(a: &Assignment) -> String {
         },
         other => other.to_string(),
     }
+}
+
+/// Paint a sidebar `tree` at `rect` through the `TreeView` contract. On a
+/// cell grid it paints no scrollbar column, so every column goes to the
+/// rows, as the legacy TUI paint did.
+fn draw_sidebar_tree(backend: &mut dyn Backend, rect: Rect, mut tree: TreeView) {
+    if backend.cell_grid() {
+        tree.style.show_scrollbar = false;
+    }
+    backend.draw_dyn(rect, &tree, &InteractionState::new());
 }

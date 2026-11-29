@@ -91,7 +91,7 @@ mod board_tabs_2282 {
     use coord_tui::fixtures::make_app_with_board_json;
     use coord_tui::CoordApp;
     use quadraui::tui::testing::{driver_with_shell, TuiDriver};
-    use quadraui::{NamedKey, Point, UiEvent};
+    use quadraui::{MouseButton, NamedKey, Point, UiEvent};
 
     /// The fixture issue set contract §7 pins for every ms-65 mock: five
     /// `claude-coordinator` issues, #101–#105, with the exact titles the
@@ -266,6 +266,7 @@ mod board_tabs_2282 {
         driver.dispatch(UiEvent::DoubleClick {
             widget: None,
             position: Point::new(x, y),
+            button: MouseButton::Left,
         });
         driver.render();
     }

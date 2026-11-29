@@ -2317,7 +2317,15 @@ impl CoordApp {
                 let is_preview = group.is_preview(idx);
                 let is_active = group.active_index() == Some(idx);
                 TabItem {
-                    label: doc_tab_label(repo, *number, &title, show_repo, is_preview, max_cols),
+                    label: doc_tab_label(
+                        repo,
+                        *number,
+                        &title,
+                        show_repo,
+                        is_preview,
+                        max_cols,
+                        &known_repos(&self.data),
+                    ),
                     is_active,
                     is_dirty: false,
                     is_preview,
@@ -2461,6 +2469,7 @@ impl CoordApp {
                         // panel only (§9's mock is Board's), so Pipeline's
                         // strip always uses §2b's undivided budget.
                         DOC_TAB_LABEL_COLS,
+                        &known_repos(&self.data),
                     ),
                     is_active,
                     is_dirty: false,

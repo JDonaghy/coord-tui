@@ -70,7 +70,7 @@ test-support = []
 # skill. To build against a local quadraui checkout during co-development,
 # use the opt-in `.cargo/config.toml` `paths` override
 # (`cargo-config-local-quadraui.toml.example`), never an edit here.
-quadraui = { version = "0.12", features = ["terminal"] }
+quadraui = { version = "0.13", features = ["terminal"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"

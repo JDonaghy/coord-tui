@@ -365,6 +365,7 @@ pub fn make_test_app(data: BoardData) -> CoordApp {
             columns: Vec::new(),
             selected_card_id: None,
             col_scroll_offset: 0,
+            has_focus: true,
         },
         kanban_layout: std::cell::RefCell::new(None),
         // #737

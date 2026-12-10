@@ -380,10 +380,15 @@ impl<'a> DagNodeIndexes<'a> {
         for oi in open_issues {
             open_issue_by_key.entry((oi.repo_name.as_str(), oi.number)).or_insert(oi);
         }
-        // #1287/#1553: same `is_workable_type` + `effective_issue_number`
-        // predicate as before, just pre-computed into a lookup set instead of
-        // re-walking `assignments` per node. A `HashSet` has no first/last
-        // distinction on a duplicate key, so no `collect()` trap here.
+        // #1287: only workable assignment types count — scoping
+        // conversations (refinement, chat, new-issue-chat, test-chat) are
+        // NOT pipeline execution and must not promote a node to InFlight.
+        // A `None` assignment_type defaults to workable ("work").
+        // #1553: keyed on `effective_issue_number`, not the raw
+        // `issue_number`, so a member node whose acceptance slice is running
+        // reads InFlight. The slice row carries the milestone's TRACKING
+        // issue in `issue_number`, so the raw number would promote the epic
+        // (never a DAG node) instead of the child the slice was authored for.
         let workable_issue_keys: std::collections::HashSet<(&str, u64)> = assignments
             .iter()
             .filter(|a| a.assignment_type.as_deref().map(is_workable_type).unwrap_or(true))
@@ -484,6 +489,9 @@ pub(crate) fn milestones_with_work_orders(
 ) -> Vec<MilestoneDagView> {
     let mut seen: std::collections::BTreeSet<(String, i64)> = std::collections::BTreeSet::new();
     let mut out = Vec::new();
+    // #134: indexed once for every milestone below rather than once per
+    // milestone inside `build_dag_nodes`.
+    let indexes = DagNodeIndexes::build(open_issues, assignments);
     for oi in open_issues {
         let Some(mn) = oi.milestone_number else { continue };
         let key = (oi.repo_name.clone(), mn);
@@ -497,7 +505,7 @@ pub(crate) fn milestones_with_work_orders(
         if work_order.is_empty() {
             continue;
         }
-        let nodes = build_dag_nodes(&work_order, &oi.repo_name, open_issues, assignments);
+        let nodes = build_dag_nodes_indexed(&work_order, &oi.repo_name, &indexes);
         out.push(MilestoneDagView {
             repo_name: oi.repo_name.clone(),
             milestone_number: mn,

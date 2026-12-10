@@ -7045,6 +7045,89 @@
         assert_eq!(groups[0].1[0].1.issue_number, 42);
     }
 
+    /// #138 black-box regression: a burst of FILTER keystrokes with no
+    /// intervening `tick()` must collapse into exactly one Board sidebar
+    /// rebuild, reflecting the *final* query — not rebuild once per
+    /// character (the pre-#138 behaviour) and not get stuck on whatever an
+    /// intermediate partial query would have matched.
+    ///
+    /// Three issues share a nested numeric substring for the *query*
+    /// (#1 ⊂ #12 ⊂ #123 — typing "1", "2", "3" narrows the number-match set
+    /// at every character if a rebuild fired per keystroke) but carry
+    /// distinct, non-overlapping *titles* ("Alpha"/"Bravo"/"Charlie") so
+    /// presence/absence assertions can't be confused by "Charlie"'s row
+    /// also literally containing the substring "#1" the way "#123" would.
+    #[test]
+    fn board_filter_burst_with_no_intervening_tick_rebuilds_once_for_final_query() {
+        use quadraui::tui::testing::driver_with_shell;
+
+        let mut a1 = make_assignment_typed("running", 1, "repo-a", Some("work"));
+        a1.issue_title = "Alpha".to_string();
+        let mut a12 = make_assignment_typed("running", 12, "repo-a", Some("work"));
+        a12.issue_title = "Bravo".to_string();
+        let mut a123 = make_assignment_typed("running", 123, "repo-a", Some("work"));
+        a123.issue_title = "Charlie".to_string();
+        let app = make_app_with_assignments(vec![a1, a12, a123]);
+        let mut driver = driver_with_shell(app, CoordApp::shell_config(), 140, 40);
+        driver.render();
+        assert!(
+            driver.screen_contains("Alpha")
+                && driver.screen_contains("Bravo")
+                && driver.screen_contains("Charlie"),
+            "sanity: all three issues visible before any filtering:\n{}",
+            driver.screen(),
+        );
+
+        // Focus the FILTER box and type "123" one keystroke at a time —
+        // no `tick()` anywhere in this burst.
+        driver.type_char('/');
+        driver.type_char('1');
+        driver.type_char('2');
+        driver.type_char('3');
+        driver.render();
+
+        let screen = driver.screen();
+        assert!(
+            screen.contains("123"),
+            "sanity: the FILTER box's own text updates immediately on every \
+             keystroke, debounce or not:\n{screen}",
+        );
+        assert!(
+            screen.contains("Alpha") && screen.contains("Bravo") && screen.contains("Charlie"),
+            "#138: with no tick yet, the row rebuild must still be pending — \
+             all three issues stay visible exactly as they were before \
+             typing, not narrowed to any intermediate or final query:\n{screen}",
+        );
+
+        // Flush the debounce — real elapsed time, mirroring the live
+        // runner's own ~60Hz `tick()` once the user pauses typing
+        // (`driver.app()` is an opaque `ShellAdapter`, so there's no
+        // internal deadline field to back-date through it instead).
+        std::thread::sleep(CoordApp::SEARCH_REBUILD_DEBOUNCE + std::time::Duration::from_millis(50));
+        driver.tick();
+        driver.render();
+
+        let screen = driver.screen();
+        assert!(
+            screen.contains("Charlie") && !screen.contains("Alpha") && !screen.contains("Bravo"),
+            "#138: once flushed, the final query (\"123\") must match only \
+             #123 (\"Charlie\"), excluding #1 (\"Alpha\") and #12 (\"Bravo\") \
+             — not whatever an intermediate keystroke's query would have \
+             matched:\n{screen}",
+        );
+
+        // A second `tick()` with no further keystrokes must be a no-op —
+        // the debounce flush above already cleared the pending deadline
+        // (`rebuild_board_sidebar` always does), so nothing further fires.
+        driver.tick();
+        let screen = driver.screen();
+        assert!(
+            screen.contains("Charlie") && !screen.contains("Alpha") && !screen.contains("Bravo"),
+            "a second tick with nothing new typed must not disturb the \
+             already-flushed filtered state:\n{screen}",
+        );
+    }
+
     /// #257 fix helper: ensure every test issue has an `open` row in the
     /// open_issues cache.  Without this, `lifecycle_section` treats a
     /// settled (done/merged) assignment as Completed because the brain
@@ -9688,6 +9771,120 @@
         );
     }
 
+    /// #138 black-box regression: Pipeline counterpart of
+    /// `board_filter_burst_with_no_intervening_tick_rebuilds_once_for_final_query`
+    /// — a burst of FILTER keystrokes with no intervening `tick()` must
+    /// collapse into exactly one Pipeline sidebar rebuild, reflecting the
+    /// final query.
+    #[test]
+    fn pipeline_filter_burst_with_no_intervening_tick_rebuilds_once_for_final_query() {
+        use quadraui::tui::testing::driver_with_shell;
+
+        let mut app = make_pipeline_app();
+        // Three issues sharing a nested numeric substring for the *query*
+        // (#1 ⊂ #12 ⊂ #123) but distinct, non-overlapping titles, same
+        // trick the Board counterpart uses to keep the assertions byte-exact.
+        app.pipeline_issues = vec![
+            PipelineIssue {
+                number: 1,
+                title: "Alpha".to_string(),
+                body: String::new(),
+                repo_slug: "acme/api".to_string(),
+                coord_repo: Some("api".to_string()),
+                matched_labels: vec!["coord".to_string()],
+                all_labels: vec!["coord".to_string(), "status:ready".to_string()],
+                is_closed: false,
+                body_truncated: false,
+                body_len: None,
+            },
+            PipelineIssue {
+                number: 12,
+                title: "Bravo".to_string(),
+                body: String::new(),
+                repo_slug: "acme/api".to_string(),
+                coord_repo: Some("api".to_string()),
+                matched_labels: vec!["coord".to_string()],
+                all_labels: vec!["coord".to_string(), "status:ready".to_string()],
+                is_closed: false,
+                body_truncated: false,
+                body_len: None,
+            },
+            PipelineIssue {
+                number: 123,
+                title: "Charlie".to_string(),
+                body: String::new(),
+                repo_slug: "acme/api".to_string(),
+                coord_repo: Some("api".to_string()),
+                matched_labels: vec!["coord".to_string()],
+                all_labels: vec!["coord".to_string(), "status:ready".to_string()],
+                is_closed: false,
+                body_truncated: false,
+                body_len: None,
+            },
+        ];
+        app.active_view = SidebarView::Pipeline;
+        // #857: "New" milestone groups default collapsed — drill the "no
+        // milestone" bucket open so the rows are on screen.
+        app.pipeline_milestone_expanded.insert(
+            ("new".to_string(), "api".to_string(), "no-milestone".to_string()),
+            true,
+        );
+        app.rebuild_pipeline_sidebar(None);
+
+        let mut driver = driver_with_shell(app, CoordApp::shell_config(), 140, 40);
+        driver.render();
+        assert!(
+            driver.screen_contains("Alpha")
+                && driver.screen_contains("Bravo")
+                && driver.screen_contains("Charlie"),
+            "sanity: all three issues visible before any filtering:\n{}",
+            driver.screen(),
+        );
+
+        // Focus the FILTER box and type "123" one keystroke at a time —
+        // no `tick()` anywhere in this burst.
+        driver.type_char('/');
+        driver.type_char('1');
+        driver.type_char('2');
+        driver.type_char('3');
+        driver.render();
+
+        let screen = driver.screen();
+        assert!(
+            screen.contains("123"),
+            "sanity: the FILTER box's own text updates immediately on every \
+             keystroke, debounce or not:\n{screen}",
+        );
+        assert!(
+            screen.contains("Alpha") && screen.contains("Bravo") && screen.contains("Charlie"),
+            "#138: with no tick yet, the row rebuild must still be pending — \
+             all three issues stay visible exactly as they were before \
+             typing, not narrowed to any intermediate or final query:\n{screen}",
+        );
+
+        // Flush the debounce — real elapsed time, mirroring the live
+        // runner's own ~60Hz `tick()` once the user pauses typing.
+        std::thread::sleep(CoordApp::SEARCH_REBUILD_DEBOUNCE + std::time::Duration::from_millis(50));
+        driver.tick();
+        driver.render();
+
+        let screen = driver.screen();
+        assert!(
+            screen.contains("Charlie") && !screen.contains("Alpha") && !screen.contains("Bravo"),
+            "#138: once flushed, the final query (\"123\") must match only \
+             #123 (\"Charlie\"), excluding #1 (\"Alpha\") and #12 (\"Bravo\"):\n{screen}",
+        );
+
+        // A second `tick()` with no further keystrokes must be a no-op.
+        driver.tick();
+        let screen = driver.screen();
+        assert!(
+            screen.contains("Charlie") && !screen.contains("Alpha") && !screen.contains("Bravo"),
+            "a second tick with nothing new typed must not disturb the \
+             already-flushed filtered state:\n{screen}",
+        );
+    }
+
     /// Black-box coverage for #1301: typing "#4" into the Pipeline FILTER
     /// box must exclude an issue whose *title* contains "4" but whose
     /// *number* does not, while a bare "4" still surfaces it (unchanged
@@ -9738,8 +9935,16 @@
 
         // Focus the FILTER box ('/') and type a bare "4": #77 surfaces via
         // its title substring, same as today.
+        // #138: the row rebuild is now debounced — sleep past the debounce
+        // window then `tick()` to flush it (mirrors the double-click-window
+        // sleep elsewhere in this file; `driver.app()` is an opaque
+        // `ShellAdapter`, so there's no field to back-date through it —
+        // see this file's other `driver.app()` comments). This is the same
+        // end state the live runner reaches once the user pauses typing.
         driver.type_char('/');
         driver.type_char('4');
+        std::thread::sleep(CoordApp::SEARCH_REBUILD_DEBOUNCE + std::time::Duration::from_millis(50));
+        driver.tick();
         driver.render();
         assert!(
             driver.screen_contains("#77"),
@@ -9753,6 +9958,8 @@
         driver.type_char('/');
         driver.type_char('#');
         driver.type_char('4');
+        std::thread::sleep(CoordApp::SEARCH_REBUILD_DEBOUNCE + std::time::Duration::from_millis(50));
+        driver.tick();
         driver.render();
         let screen = driver.screen();
         assert!(

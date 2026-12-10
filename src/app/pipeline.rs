@@ -5740,6 +5740,11 @@ impl CoordApp {
     /// in-memory state — that's correct for callers that haven't swapped
     /// `pipeline_issues`.  See [`capture_pipeline_selection_id`].
     pub(crate) fn rebuild_pipeline_sidebar(&mut self, prev_sel_override: Option<(String, u64)>) {
+        // #138: this rebuild is at least as fresh as whatever a still-armed
+        // debounced rebuild deadline would have produced — clear it so
+        // `flush_pending_search_rebuilds` doesn't redundantly rebuild again
+        // once that deadline elapses.
+        self.pipeline_search_rebuild_due = None;
         // Preserve selection across rebuilds by (repo_slug, issue#).  Use
         // the caller-provided value when available (it captured before any
         // pipeline_issues swap) and only fall back to the internal capture

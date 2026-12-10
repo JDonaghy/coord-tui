@@ -1408,19 +1408,24 @@ impl CoordApp {
                         needs_redraw = true;
                     }
                     // Backspace while search is active removes char before cursor.
+                    // #138: debounced — see `schedule_board_search_rebuild`'s
+                    // doc. The FILTER box's own text/cursor still updates
+                    // immediately; only the (expensive) filtered row
+                    // rebuild is deferred to `tick()`.
                     Key::Named(NamedKey::Backspace)
                         if self.active_view == SidebarView::Board && self.board_search.focused =>
                     {
                         self.board_search.backspace();
-                        self.rebuild_board_sidebar();
+                        self.schedule_board_search_rebuild();
                         needs_redraw = true;
                     }
-                    // Any printable char while search is active inserts at cursor.
+                    // Any printable char while search is active inserts at
+                    // cursor. #138: debounced — see the Backspace arm above.
                     Key::Char(ch)
                         if self.active_view == SidebarView::Board && self.board_search.focused =>
                     {
                         self.board_search.insert_char(*ch);
-                        self.rebuild_board_sidebar();
+                        self.schedule_board_search_rebuild();
                         needs_redraw = true;
                     }
                     // '/' activates search when not already active.
@@ -1458,22 +1463,26 @@ impl CoordApp {
                         self.rebuild_pipeline_sidebar(None);
                         needs_redraw = true;
                     }
-                    // Backspace while search is active removes char before cursor.
+                    // Backspace while search is active removes char before
+                    // cursor. #138: debounced — see
+                    // `schedule_pipeline_search_rebuild`'s doc (mirrors the
+                    // Board arm above).
                     Key::Named(NamedKey::Backspace)
                         if self.active_view == SidebarView::Pipeline
                             && self.pipeline_search.focused =>
                     {
                         self.pipeline_search.backspace();
-                        self.rebuild_pipeline_sidebar(None);
+                        self.schedule_pipeline_search_rebuild();
                         needs_redraw = true;
                     }
-                    // Any printable char while search is active inserts at cursor.
+                    // Any printable char while search is active inserts at
+                    // cursor. #138: debounced — see the Backspace arm above.
                     Key::Char(ch)
                         if self.active_view == SidebarView::Pipeline
                             && self.pipeline_search.focused =>
                     {
                         self.pipeline_search.insert_char(*ch);
-                        self.rebuild_pipeline_sidebar(None);
+                        self.schedule_pipeline_search_rebuild();
                         needs_redraw = true;
                     }
                     // '/' activates search when not already active.

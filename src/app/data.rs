@@ -1805,6 +1805,81 @@ pub(crate) fn compute_staging_local(
     result
 }
 
+/// #139 (follow-through of #136): cheap, order-sensitive fingerprint over
+/// exactly the `BoardData` fields `rebuild_board_sidebar`'s `issues_by_repo()`
+/// reads to build the Board sidebar — `machines` (repo membership),
+/// `open_issues`, `assignments`, `merge_queue` (the "merged" check) and
+/// `epic_children`. `apply_pending_data` (`app/mod.rs`) compares this against
+/// the previous tick's value and skips the whole `rebuild_board_sidebar()`
+/// pass when it matches — on an idle board, every 5s auto-refresh cadence
+/// tick was otherwise rebuilding the full sidebar for a payload that was
+/// byte-identical to what's already on screen.
+///
+/// Deliberately NOT a full `PartialEq`/`Hash` derive over the wire types
+/// themselves: `Assignment` alone carries 81 fields and lives in the sealed,
+/// codegen'd `types/generated.rs` (#136's audit ruled that out — a derive
+/// can't be hand-added to a file a drift check byte-compares against the
+/// generator's own output). This hand-picks the subset those rows actually
+/// render through the Board sidebar and threads it through a plain
+/// `Hasher`, the same "cheap approximation, not exhaustive equality"
+/// trade-off the chat-transcript cache key makes (`render.rs`'s
+/// `(id, sse.lines.len(), inject_transcript.len())`). A false "changed"
+/// verdict just costs one redundant rebuild (safe); a false "unchanged"
+/// verdict would leave the sidebar stale, which is why every field read by
+/// `issues_by_repo()` for sidebar grouping/sorting/status is included here.
+pub(crate) fn board_sidebar_fingerprint(data: &BoardData) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+
+    data.machines.len().hash(&mut h);
+    for m in &data.machines {
+        m.name.hash(&mut h);
+        m.repos.hash(&mut h);
+    }
+
+    data.open_issues.len().hash(&mut h);
+    for oi in &data.open_issues {
+        oi.repo_name.hash(&mut h);
+        oi.number.hash(&mut h);
+        oi.title.hash(&mut h);
+        oi.state.hash(&mut h);
+        oi.labels.hash(&mut h);
+        oi.milestone_number.hash(&mut h);
+        oi.milestone_title.hash(&mut h);
+    }
+
+    data.assignments.len().hash(&mut h);
+    for a in &data.assignments {
+        a.id.hash(&mut h);
+        a.repo.hash(&mut h);
+        a.issue_number.hash(&mut h);
+        a.issue_title.hash(&mut h);
+        a.status.hash(&mut h);
+        // f64 isn't `Hash` (NaN); bit-pattern equality is fine here — the
+        // same wire value always re-parses to the same bits.
+        a.dispatched_at.map(f64::to_bits).hash(&mut h);
+    }
+
+    data.merge_queue.len().hash(&mut h);
+    for mq in &data.merge_queue {
+        mq.issue_number.hash(&mut h);
+        mq.state.hash(&mut h);
+    }
+
+    data.epic_children.len().hash(&mut h);
+    for ec in &data.epic_children {
+        ec.repo_name.hash(&mut h);
+        ec.tracking_issue.hash(&mut h);
+        ec.children.len().hash(&mut h);
+        for child in &ec.children {
+            child.number.hash(&mut h);
+            child.state.hash(&mut h);
+        }
+    }
+
+    h.finish()
+}
+
 /// #2895: the ONLY board read path — coord-tui is daemon-required.
 ///
 /// Before this, a missing `board_service` fell through to opening

@@ -9078,6 +9078,106 @@
         );
     }
 
+    /// #139 (follow-through of #136): an idle auto-refresh tick whose
+    /// `open_issues`/`assignments`/`epic_children` are byte-identical to the
+    /// last rebuild's must skip `rebuild_board_sidebar()` entirely — proven
+    /// here by planting a sentinel row in `board_issues_cache` (which only a
+    /// real `rebuild_board_sidebar()` pass, via `issues_by_repo()`, would
+    /// ever overwrite) and checking it survives an identical-data tick but
+    /// NOT a genuinely different one.
+    #[test]
+    fn apply_pending_data_skips_board_sidebar_rebuild_when_fingerprint_unchanged() {
+        fn open_issue(number: u64, title: &str) -> OpenIssue {
+            OpenIssue {
+                repo_name: "repo-a".to_string(),
+                number,
+                title: title.to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                labels: Vec::new(),
+                milestone_number: None,
+                milestone_title: None,
+                body_truncated: false,
+                body_len: None,
+                // #1941: fields added to the generated wire DTO; not exercised by this test.
+                synced_at: None,
+                state_reason: String::new(),
+            }
+        }
+        fn seed_board_data() -> BoardData {
+            BoardData {
+                machines: vec![Machine {
+                    name: "m1".to_string(),
+                    host: String::new(),
+                    reachable: true,
+                    active_count: 0,
+                    repos: vec!["repo-a".to_string()],
+                    version: None,
+                    worktree_bytes: 0,
+                }],
+                assignments: vec![make_assignment_typed("running", 1, "repo-a", Some("work"))],
+                open_issues: vec![open_issue(1, "Issue 1")],
+                ..BoardData::default()
+            }
+        }
+
+        const SENTINEL: &str = "sentinel-repo-that-does-not-exist";
+        let mut app = make_test_app(BoardData::default());
+
+        // First tick: real data, no prior fingerprint — the rebuild must run.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        tx1.send(seed_board_data()).unwrap();
+        app.pending_data = Some(rx1);
+        assert!(app.apply_pending_data(), "first tick must be consumed");
+        assert_eq!(
+            app.board_issues_cache.iter().find(|(r, _)| r == "repo-a").map(|(_, v)| v.len()),
+            Some(1),
+            "sanity: repo-a's one issue made it into the cache",
+        );
+
+        // Plant a sentinel the real rebuild would never produce.
+        app.board_issues_cache.push((SENTINEL.to_string(), Vec::new()));
+
+        // Second tick: byte-identical data — the fingerprint must match, so
+        // the rebuild is skipped and the sentinel survives.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(seed_board_data()).unwrap();
+        app.pending_data = Some(rx2);
+        assert!(app.apply_pending_data(), "an unchanged tick is still consumed");
+        let repo_names: Vec<&str> =
+            app.board_issues_cache.iter().map(|(r, _)| r.as_str()).collect();
+        assert!(
+            repo_names.contains(&SENTINEL),
+            "#139: an unchanged tick must skip rebuild_board_sidebar() — a \
+             real rebuild would have wiped this sentinel out: {repo_names:?}",
+        );
+
+        // Third tick: genuinely different data (a new issue + assignment) —
+        // the fingerprint must differ, so the rebuild runs and wipes the
+        // sentinel while picking up the new issue.
+        let mut changed = seed_board_data();
+        changed
+            .assignments
+            .push(make_assignment_typed("running", 2, "repo-a", Some("work")));
+        changed.open_issues.push(open_issue(2, "Issue 2"));
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        tx3.send(changed).unwrap();
+        app.pending_data = Some(rx3);
+        assert!(app.apply_pending_data(), "a changed tick is consumed");
+        let repo_names: Vec<&str> =
+            app.board_issues_cache.iter().map(|(r, _)| r.as_str()).collect();
+        assert!(
+            !repo_names.contains(&SENTINEL),
+            "#139: a genuinely changed tick must still run rebuild_board_sidebar(), \
+             which rebuilds board_issues_cache from scratch: {repo_names:?}",
+        );
+        assert_eq!(
+            app.board_issues_cache.iter().find(|(r, _)| r == "repo-a").map(|(_, v)| v.len()),
+            Some(2),
+            "the rebuilt cache must reflect both issues now",
+        );
+    }
+
     // ── #290: sidebar dedup during open→closed transition ────────────────
 
     #[test]

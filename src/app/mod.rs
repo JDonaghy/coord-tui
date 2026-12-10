@@ -6309,10 +6309,12 @@ impl CoordApp {
                 // see `board_sidebar_fingerprint` (`app/data.rs`)'s doc
                 // comment for exactly what's covered and why a false
                 // "changed" verdict is the only safe way to err.
+                // `rebuild_board_sidebar()` itself stamps
+                // `board_sidebar_last_fingerprint` once it runs, so this
+                // site only needs to decide whether to call it.
                 let sidebar_fp = board_sidebar_fingerprint(&self.data);
                 if self.board_sidebar_last_fingerprint != Some(sidebar_fp) {
                     self.rebuild_board_sidebar();
-                    self.board_sidebar_last_fingerprint = Some(sidebar_fp);
                 }
                 // #1326: reconcile the Project/Workspace model against the
                 // repos this tick just confirmed exist (drops stale repos,
@@ -6342,11 +6344,13 @@ impl CoordApp {
                 // repo, or the assignment was created directly via `coord assign`
                 // before the first sync).  The d3dcd39 fix only iterated
                 // data.open_issues, which misses assignment-only Board entries.
-                // Use board_issues_cache instead — it was just rebuilt above by
-                // rebuild_board_sidebar() and includes BOTH open_issues-based
-                // entries AND assignment-only entries, exactly matching the full
-                // set of issues visible on the Board.  A session is pruned only
-                // when its issue is gone from BOTH the pipeline AND the board.
+                // Use board_issues_cache instead — whether freshly rebuilt
+                // above or carried over from an earlier tick (#139: skipped
+                // when this tick's data fingerprint is unchanged), it
+                // includes BOTH open_issues-based entries AND assignment-only
+                // entries, exactly matching the full set of issues visible
+                // on the Board.  A session is pruned only when its issue is
+                // gone from BOTH the pipeline AND the board.
                 for (repo, groups) in &self.board_issues_cache {
                     let slug = self
                         .data
@@ -7394,6 +7398,15 @@ impl CoordApp {
                 col.scroll_offset = *offset;
             }
         }
+
+        // #139 (non-blocking review follow-up): record the fingerprint of
+        // the `self.data` this rebuild just ran against, here rather than
+        // only at the `apply_pending_data` call site. ~20 other call sites
+        // (events.rs, dialogs.rs, the filter-debounce flush, …) invoke this
+        // method directly after mutating `self.data`; setting the stamp
+        // locally keeps it describing whatever data the sidebar actually
+        // reflects, no matter which caller triggered the rebuild.
+        self.board_sidebar_last_fingerprint = Some(board_sidebar_fingerprint(&self.data));
     }
 
     /// Repo section offset: 1 for the search form + 1 more if proposals exist.

@@ -1806,27 +1806,31 @@ pub(crate) fn compute_staging_local(
 }
 
 /// #139 (follow-through of #136): cheap, order-sensitive fingerprint over
-/// exactly the `BoardData` fields `rebuild_board_sidebar`'s `issues_by_repo()`
-/// reads to build the Board sidebar — `machines` (repo membership),
-/// `open_issues`, `assignments`, `merge_queue` (the "merged" check) and
-/// `epic_children`. `apply_pending_data` (`app/mod.rs`) compares this against
-/// the previous tick's value and skips the whole `rebuild_board_sidebar()`
-/// pass when it matches — on an idle board, every 5s auto-refresh cadence
-/// tick was otherwise rebuilding the full sidebar for a payload that was
-/// byte-identical to what's already on screen.
+/// the `BoardData` fields that feed `rebuild_board_sidebar()` — not just
+/// `issues_by_repo()`'s own grouping/sorting, but every field the rebuild's
+/// outputs (the cached `IssueGroup.assignments`, the kanban model) or their
+/// readers (the Board detail pane, kanban stage badges, lifecycle bucketing)
+/// read back out of those cached `Assignment` copies. `apply_pending_data`
+/// (`app/mod.rs`) compares this against the previous tick's value and skips
+/// the whole `rebuild_board_sidebar()` pass when it matches — on an idle
+/// board, every 5s auto-refresh cadence tick was otherwise rebuilding the
+/// full sidebar for a payload that was byte-identical to what's already on
+/// screen.
 ///
 /// Deliberately NOT a full `PartialEq`/`Hash` derive over the wire types
 /// themselves: `Assignment` alone carries 81 fields and lives in the sealed,
 /// codegen'd `types/generated.rs` (#136's audit ruled that out — a derive
 /// can't be hand-added to a file a drift check byte-compares against the
 /// generator's own output). This hand-picks the subset those rows actually
-/// render through the Board sidebar and threads it through a plain
-/// `Hasher`, the same "cheap approximation, not exhaustive equality"
-/// trade-off the chat-transcript cache key makes (`render.rs`'s
+/// render through the Board sidebar/detail pane/kanban card and threads it
+/// through a plain `Hasher`, the same "cheap approximation, not exhaustive
+/// equality" trade-off the chat-transcript cache key makes (`render.rs`'s
 /// `(id, sse.lines.len(), inject_transcript.len())`). A false "changed"
 /// verdict just costs one redundant rebuild (safe); a false "unchanged"
-/// verdict would leave the sidebar stale, which is why every field read by
-/// `issues_by_repo()` for sidebar grouping/sorting/status is included here.
+/// verdict would leave the sidebar/detail pane/kanban badges stale, which is
+/// why every field any of those readers touch on a cached `Assignment` is
+/// included here — not only the ones `issues_by_repo()` itself reads for
+/// grouping.
 pub(crate) fn board_sidebar_fingerprint(data: &BoardData) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1855,9 +1859,23 @@ pub(crate) fn board_sidebar_fingerprint(data: &BoardData) -> u64 {
         a.issue_number.hash(&mut h);
         a.issue_title.hash(&mut h);
         a.status.hash(&mut h);
+        // #139 blocking fix: the Board detail pane (`mod.rs`'s
+        // `board_detail_issue_group()` path) and kanban badges read these
+        // straight off the cached `Assignment` copy `issues_by_repo()`
+        // clones into `board_issues_cache` — a change to any of them must
+        // invalidate the fingerprint even though `status` itself is
+        // unchanged (e.g. a running assignment whose `branch`/`model` gets
+        // filled in, or is moved to another `machine`).
+        a.machine.hash(&mut h);
+        a.assignment_type.hash(&mut h);
+        a.branch.hash(&mut h);
+        a.model.hash(&mut h);
+        a.exit_code.hash(&mut h);
+        a.review_verdict.hash(&mut h);
         // f64 isn't `Hash` (NaN); bit-pattern equality is fine here — the
         // same wire value always re-parses to the same bits.
         a.dispatched_at.map(f64::to_bits).hash(&mut h);
+        a.finished_at.map(f64::to_bits).hash(&mut h);
     }
 
     data.merge_queue.len().hash(&mut h);

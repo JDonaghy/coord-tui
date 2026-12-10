@@ -1141,6 +1141,54 @@ impl CoordApp {
         "new"
     }
 
+    /// #136: the indexed counterpart of `pipeline_lifecycle_section` — same
+    /// classification, but resolves the epic branch through a pre-built
+    /// `children_lookup`/`DagNodeIndexes` instead of `epic_children_for`'s
+    /// O(epics) `find_map` plus a from-scratch `build_dag_nodes` index per
+    /// epic. Use this from a caller resolving many issues per pass: the
+    /// per-issue classification loops behind `rebuild_pipeline_sidebar`
+    /// (`pipeline_active_issues_impl`, `pipeline_repos_for_state_impl`,
+    /// `derive_current_stage_indexed`), which previously paid that O(epics)
+    /// + O(open_issues + assignments) cost on every call, for every issue,
+    /// making one Pipeline sidebar rebuild O(backlog × epics).
+    pub(crate) fn pipeline_lifecycle_section_indexed(
+        &self,
+        issue: &PipelineIssue,
+        children_lookup: &std::collections::HashMap<(&str, u64), &[EpicChild]>,
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> &'static str {
+        if issue.is_closed {
+            return "done";
+        }
+        if let Some(repo_name) = issue.coord_repo.as_deref() {
+            if let Some(children) = children_lookup.get(&(repo_name, issue.number)).copied() {
+                return Self::epic_lifecycle_section_indexed(issue, children, dag_indexes);
+            }
+        }
+        if self.merge_stage_status_for(issue) == StageStatus::Done {
+            return "done";
+        }
+        let has_work_assignment = self.data.assignments.iter().any(|a| {
+            a.effective_issue_number() == issue.number
+                && issue
+                    .coord_repo
+                    .as_deref()
+                    .map(|r| r == a.repo)
+                    .unwrap_or(true)
+                && a.assignment_type
+                    .as_deref()
+                    .map(is_workable_type)
+                    .unwrap_or(true)
+        });
+        if has_work_assignment {
+            return "in-progress";
+        }
+        if labels_carry_queued_label(&issue.all_labels) {
+            return "in-progress";
+        }
+        "new"
+    }
+
     /// #1253: classify an epic tracking issue's lifecycle section by
     /// aggregate *child* state rather than the epic's own (near-always-
     /// absent) direct assignment. Reuses `build_dag_nodes` — the same
@@ -1183,6 +1231,42 @@ impl CoordApp {
         // individually before the epic itself was marked ready).
         if labels_carry_queued_label(&issue.all_labels)
             || self.children_carry_queued_label(&repo_name, children)
+        {
+            return "in-progress";
+        }
+        "new"
+    }
+
+    /// #136: the indexed counterpart of `epic_lifecycle_section` — same
+    /// Done/InFlight/Ready aggregation, but resolves it through a pre-built
+    /// `DagNodeIndexes` (`build_dag_nodes_indexed`) instead of rebuilding
+    /// the `open_issues`/`assignments` index from scratch for every epic.
+    /// No `&self` needed: every input it reads (`issue`, `children`,
+    /// `dag_indexes`) is already a parameter. Use this from a caller
+    /// resolving many epics per pass — `pipeline_lifecycle_section_indexed`.
+    fn epic_lifecycle_section_indexed(
+        issue: &PipelineIssue,
+        children: &[EpicChild],
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> &'static str {
+        let repo_name = issue.coord_repo.clone().unwrap_or_default();
+        let work_order: Vec<WorkOrderNode> = children
+            .iter()
+            .map(|c| WorkOrderNode {
+                issue_number: c.number,
+                group: None,
+                after: Vec::new(),
+            })
+            .collect();
+        let nodes = build_dag_nodes_indexed(&work_order, &repo_name, dag_indexes);
+        let any_progress = nodes
+            .iter()
+            .any(|n| matches!(n.state, NodeState::Done | NodeState::InFlight));
+        if any_progress {
+            return "in-progress";
+        }
+        if labels_carry_queued_label(&issue.all_labels)
+            || Self::children_carry_queued_label_indexed(&repo_name, children, dag_indexes)
         {
             return "in-progress";
         }
@@ -1285,6 +1369,38 @@ impl CoordApp {
     /// #1500: true when any of `children` currently carries [`QUEUED_LABEL`].
     fn children_carry_queued_label(&self, repo_name: &str, children: &[EpicChild]) -> bool {
         !self.queued_child_numbers(repo_name, children).is_empty()
+    }
+
+    /// #136: the indexed counterpart of `queued_child_numbers` — resolves
+    /// each child's labels through a pre-built `DagNodeIndexes` (its
+    /// `labels_for`, the same `(repo, number) -> OpenIssue` index
+    /// `build_dag_nodes_indexed` uses) instead of a fresh O(open_issues)
+    /// `.find()` per child. Use this from a caller resolving many epics per
+    /// pass — `epic_lifecycle_section_indexed`, in turn used by
+    /// `pipeline_lifecycle_section_indexed`.
+    fn queued_child_numbers_indexed(
+        repo_name: &str,
+        children: &[EpicChild],
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> Vec<u64> {
+        children
+            .iter()
+            .filter(|c| {
+                dag_indexes
+                    .labels_for(repo_name, c.number)
+                    .is_some_and(labels_carry_queued_label)
+            })
+            .map(|c| c.number)
+            .collect()
+    }
+
+    /// #136: the indexed counterpart of `children_carry_queued_label`.
+    fn children_carry_queued_label_indexed(
+        repo_name: &str,
+        children: &[EpicChild],
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> bool {
+        !Self::queued_child_numbers_indexed(repo_name, children, dag_indexes).is_empty()
     }
 
     /// #1500: does `issue` carry the `status:queued` staging marker —
@@ -1690,12 +1806,22 @@ impl CoordApp {
                 dedup.insert((issue.repo_slug.clone(), issue.number), i);
             }
         }
+        // #136: built ONCE for this whole pass — `pipeline_lifecycle_section`
+        // re-indexes `data.epic_children`/`data.open_issues`/`data.assignments`
+        // from scratch for every epic issue it classifies, which made this
+        // O(backlog) loop pay an extra O(epics) + O(open_issues + assignments)
+        // per epic. `pipeline_lifecycle_section_indexed` amortizes that
+        // across the whole dedup set via these two indexes instead.
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         let mut idxs: Vec<usize> = dedup
             .values()
             .copied()
             .filter(|&i| {
                 let issue = &self.pipeline_issues[i];
-                self.pipeline_lifecycle_section(issue) == "in-progress"
+                self.pipeline_lifecycle_section_indexed(issue, &children_lookup, &dag_indexes)
+                    == "in-progress"
                     && (!apply_search || self.pipeline_search.matches(issue.number, &issue.title))
             })
             .collect();
@@ -2185,9 +2311,18 @@ impl CoordApp {
     /// set is still appended, so a stale selection stays visible (and
     /// steppable back out of) instead of silently reading as "all repos".
     pub(crate) fn completed_repo_choices(&self) -> Vec<String> {
+        // #136: `render_content` calls this (via `completed_rows`, and
+        // directly for the repo selector) every frame the Completed tab is
+        // open — built once per call rather than once per epic issue, same
+        // amortization as `pipeline_active_issues_impl`.
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         let mut out: Vec<String> = vec![String::new()];
         for issue in &self.pipeline_issues {
-            if self.pipeline_lifecycle_section(issue) != "done" {
+            if self.pipeline_lifecycle_section_indexed(issue, &children_lookup, &dag_indexes)
+                != "done"
+            {
                 continue;
             }
             let key = Self::pipeline_repo_key(issue).to_string();
@@ -2236,10 +2371,20 @@ impl CoordApp {
             .filter(|r| !r.is_empty())
             .collect();
 
+        // #136: built once for this call, same as `completed_repo_choices`.
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         let mut rows: Vec<CompletedRow> = dedup
             .values()
             .copied()
-            .filter(|&i| self.pipeline_lifecycle_section(&self.pipeline_issues[i]) == "done")
+            .filter(|&i| {
+                self.pipeline_lifecycle_section_indexed(
+                    &self.pipeline_issues[i],
+                    &children_lookup,
+                    &dag_indexes,
+                ) == "done"
+            })
             .filter(|&i| {
                 repo_filter.is_empty()
                     || Self::pipeline_repo_key(&self.pipeline_issues[i]) == repo_filter
@@ -3061,6 +3206,16 @@ impl CoordApp {
                 repos.push(key);
             }
         }
+        // #136: built ONCE for this whole pass, not once per `(repo_key, issue)`
+        // pair below — see `pipeline_active_issues_impl`'s identical note.
+        // This loop in particular calls `pipeline_lifecycle_section` once per
+        // issue PER REPO (the outer `for repo_key in repos` re-filters the
+        // whole dedup set each time), so the un-indexed classifier's O(epics)
+        // + O(open_issues + assignments) cost was being paid O(repos) times
+        // over for the same epic issue.
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         let mut result: Vec<(String, Vec<usize>)> = Vec::new();
         for repo_key in repos {
             let mut idxs: Vec<usize> = dedup
@@ -3069,7 +3224,11 @@ impl CoordApp {
                 .filter(|&i| {
                     let issue = &self.pipeline_issues[i];
                     Self::pipeline_repo_key(issue) == repo_key.as_str()
-                        && self.pipeline_lifecycle_section(issue) == lc_key
+                        && self.pipeline_lifecycle_section_indexed(
+                            issue,
+                            &children_lookup,
+                            &dag_indexes,
+                        ) == lc_key
                 })
                 .collect();
             idxs.sort_unstable();
@@ -5606,6 +5765,18 @@ impl CoordApp {
                 .is_some_and(|(r, n)| *r == issue.repo_slug && *n == issue.number)
                 .then(|| StyledSpan::with_fg("▸ ".to_string(), Color::rgb(220, 220, 120)))
         };
+        // #136: built ONCE for this whole rebuild, threaded through every
+        // `derive_current_stage_indexed` call in the row-emission loop below
+        // — each VISIBLE row used to call the un-indexed `derive_current_stage`,
+        // which re-scanned `data.epic_children` (O(epics)) and rebuilt
+        // `build_dag_nodes`'s `open_issues`/`assignments` indexes
+        // (O(open_issues + assignments)) from scratch for every epic row,
+        // on top of the identical cost `pipeline_active_issues_impl`/
+        // `pipeline_repos_for_state_impl` above already pay per bucket —
+        // making one Pipeline sidebar rebuild O(backlog × epics) end to end.
+        let pipeline_children_lookup = self.epic_children_lookup();
+        let pipeline_dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         // Preserve panel scroll across rebuilds — without this, every 15 s
         // refresh resets the sidebar's scroll to 0 and yanks the visible
         // area back to the top, even when the selection itself is restored
@@ -6100,7 +6271,11 @@ impl CoordApp {
                                     if Self::is_globally_nested(issue, &globally_nested) {
                                         continue;
                                     }
-                                    let stage_name = self.derive_current_stage(issue);
+                                    let stage_name = self.derive_current_stage_indexed(
+                                        issue,
+                                        &pipeline_children_lookup,
+                                        &pipeline_dag_indexes,
+                                    );
                                     let (badge_text, badge_color) = stage_badge(&stage_name, &self.active_theme);
                                     let title_color = if issue.coord_repo.is_some() {
                                         Color::rgb(210, 210, 210)
@@ -6239,7 +6414,11 @@ impl CoordApp {
                                 if Self::is_globally_nested(issue, &globally_nested) {
                                     continue;
                                 }
-                                let stage_name = self.derive_current_stage(issue);
+                                let stage_name = self.derive_current_stage_indexed(
+                                    issue,
+                                    &pipeline_children_lookup,
+                                    &pipeline_dag_indexes,
+                                );
                                 let (badge_text, badge_color) = stage_badge(&stage_name, &self.active_theme);
                                 let title_color = if issue.coord_repo.is_some() {
                                     Color::rgb(210, 210, 210)
@@ -7747,11 +7926,38 @@ impl CoordApp {
     ///    was re-dispatched after a review completed, the review stage becomes
     ///    `Stale` (not `Done` or `Skipped`), which would again halt the badge
     ///    at "review" even though the issue is closed.
+    ///
+    /// #136: `rebuild_pipeline_sidebar`'s row loop — the one production
+    /// caller — now goes through `derive_current_stage_indexed` directly
+    /// (it already has the rebuild's once-built indexes in scope), so this
+    /// is a test-only, build-the-index-and-call-that wrapper, same shape as
+    /// `build_dag_nodes`/`epic_child_rows_for`'s un-indexed counterparts.
+    /// `#[cfg(test)]` because unlike those, it has no non-test caller left
+    /// to justify a `pub(crate)` signature in a non-test build.
+    #[cfg(test)]
     pub(crate) fn derive_current_stage(&self, issue: &PipelineIssue) -> String {
-        // Lifecycle section is the authoritative summary.  If the issue is
-        // already in "done", the badge must read "done" — never a bare stage
-        // name that would be visually indistinguishable from a lifecycle label.
-        if self.pipeline_lifecycle_section(issue) == "done" {
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
+        self.derive_current_stage_indexed(issue, &children_lookup, &dag_indexes)
+    }
+
+    /// #136: the indexed counterpart of `derive_current_stage` — same
+    /// stage-badge derivation, but resolves the lifecycle short-circuit
+    /// through `pipeline_lifecycle_section_indexed` instead of
+    /// `pipeline_lifecycle_section`. `rebuild_pipeline_sidebar`'s row loop
+    /// calls this once per VISIBLE row, so without it this O(epics) +
+    /// O(open_issues + assignments) cost repeated per issue — on top of the
+    /// identical cost `pipeline_active_issues_impl`/
+    /// `pipeline_repos_for_state_impl` already paid to bucket those same
+    /// issues — made one sidebar rebuild O(backlog × epics) end to end.
+    pub(crate) fn derive_current_stage_indexed(
+        &self,
+        issue: &PipelineIssue,
+        children_lookup: &std::collections::HashMap<(&str, u64), &[EpicChild]>,
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> String {
+        if self.pipeline_lifecycle_section_indexed(issue, children_lookup, dag_indexes) == "done" {
             return "done".to_string();
         }
         let stages = self.pipeline_stage_names();

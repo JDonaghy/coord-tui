@@ -349,16 +349,34 @@ pub(crate) fn build_dag_nodes(
     open_issues: &[OpenIssue],
     assignments: &[Assignment],
 ) -> Vec<MilestoneDagNode> {
+    // #134: index `open_issues`/`assignments` ONCE per call (each O(n)) rather
+    // than re-scanning them with a `.find()`/`.any()` per `work_order` node
+    // below — the un-indexed version was O(work_order.len() × (open_issues.len()
+    // + assignments.len())), which is the dominant cost of a Board-sidebar
+    // rebuild once an epic has more than a handful of children against a
+    // large backlog.
+    let open_issue_by_number: std::collections::HashMap<u64, &OpenIssue> = open_issues
+        .iter()
+        .filter(|oi| oi.repo_name == repo_name)
+        .map(|oi| (oi.number, oi))
+        .collect();
+    // #1287/#1553: same `is_workable_type` + `effective_issue_number` predicate
+    // as before, just pre-computed into a lookup set instead of re-walking
+    // `assignments` for every node.
+    let workable_issue_numbers: std::collections::HashSet<u64> = assignments
+        .iter()
+        .filter(|a| {
+            a.repo == repo_name
+                && a.assignment_type.as_deref().map(is_workable_type).unwrap_or(true)
+        })
+        .map(|a| a.effective_issue_number())
+        .collect();
+
     let terminal: std::collections::HashSet<u64> = work_order
         .iter()
-        .filter(|n| {
-            match open_issues
-                .iter()
-                .find(|oi| oi.repo_name == repo_name && oi.number == n.issue_number)
-            {
-                Some(oi) => oi.state == "closed",
-                None => true, // aged out of the sync cache ⇒ presumed closed/done.
-            }
+        .filter(|n| match open_issue_by_number.get(&n.issue_number) {
+            Some(oi) => oi.state == "closed",
+            None => true, // aged out of the sync cache ⇒ presumed closed/done.
         })
         .map(|n| n.issue_number)
         .collect();
@@ -366,29 +384,16 @@ pub(crate) fn build_dag_nodes(
     work_order
         .iter()
         .map(|n| {
-            let found = open_issues
-                .iter()
-                .find(|oi| oi.repo_name == repo_name && oi.number == n.issue_number);
+            let found = open_issue_by_number.get(&n.issue_number).copied();
             let state = if terminal.contains(&n.issue_number) {
                 NodeState::Done
-            } else if assignments.iter().any(|a| {
+            } else if workable_issue_numbers.contains(&n.issue_number) {
                 // #1287: widen InFlight from "has a *running* assignment" to "has
                 // ANY workable assignment" — a child whose work has completed but
                 // whose issue is still open (Test/Review/Merge pending, no live
                 // session) must not fall back to Ready.  Scoping conversations
                 // (refinement, chat, new-issue-chat, test-chat) are NOT pipeline
-                // execution and do NOT promote a node out of Ready — same
-                // is_workable_type predicate as the Pipeline lifecycle classifier.
-                // None assignment_type defaults to true (treated as "work").
-                // #1553: `effective_issue_number` so a member node whose
-                // acceptance slice is running reads InFlight. The slice row
-                // carries the milestone's TRACKING issue in `issue_number`,
-                // so the raw match would have promoted the epic (never a DAG
-                // node) instead of the child it was authored for.
-                a.repo == repo_name
-                    && a.effective_issue_number() == n.issue_number
-                    && a.assignment_type.as_deref().map(is_workable_type).unwrap_or(true)
-            }) {
+                // execution and do NOT promote a node out of Ready.
                 NodeState::InFlight
             } else {
                 let unmet: Vec<u64> = n

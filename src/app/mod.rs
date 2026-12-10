@@ -2497,6 +2497,15 @@ pub struct CoordApp {
     // ── Board search / milestone state ──────────────────────────────────
     /// Filter state (query / cursor / focus) for the Board sidebar's FILTER box.
     board_search: SidebarFilter,
+    /// #138: deadline for the next *debounced* `rebuild_board_sidebar` pass,
+    /// armed by every Board FILTER keystroke
+    /// (`schedule_board_search_rebuild`) instead of rebuilding synchronously.
+    /// `tick()`'s `flush_pending_search_rebuilds` fires the rebuild once
+    /// `Instant::now()` reaches this and clears it back to `None` — a fast
+    /// typist re-arms the same deadline on every keystroke, so only the
+    /// burst's *last* one survives to actually trigger a rebuild. `None`
+    /// means no Board rebuild is pending.
+    board_search_rebuild_due: Option<Instant>,
     /// #406/#410/#857: Expanded state for each (repo, milestone_key) pair.
     /// Default for an untouched key: expanded when the milestone has
     /// in-flight items, collapsed otherwise (#857 — milestones-first view;
@@ -2614,6 +2623,9 @@ pub struct CoordApp {
     pipeline_state_section_names: Vec<&'static str>,
     /// Filter state (query / cursor / focus) for the Pipeline sidebar's FILTER box.
     pipeline_search: SidebarFilter,
+    /// #138: Pipeline counterpart of `board_search_rebuild_due` — see its
+    /// doc for the debounce/coalescing contract.
+    pipeline_search_rebuild_due: Option<Instant>,
     /// Expanded state for each (lifecycle_key, group_key) sub-group in the
     /// Pipeline sidebar's New/Refining/Pending/In-progress sections (Done is
     /// a flat list post-#728 and never keys into this map).  Default: true
@@ -4502,6 +4514,7 @@ impl CoordApp {
             last_notify: Instant::now(),
             issue_sync_last: None,
             board_search: SidebarFilter::default(),
+            board_search_rebuild_due: None,
             board_milestone_expanded: std::collections::HashMap::new(),
             board_epic_expanded: std::collections::HashMap::new(),
             board_epic_row_keys: std::collections::HashMap::new(),
@@ -4518,6 +4531,7 @@ impl CoordApp {
             pipeline_repo_names: Vec::new(),
             pipeline_state_section_names: Vec::new(),
             pipeline_search: SidebarFilter::default(),
+            pipeline_search_rebuild_due: None,
             pipeline_lifecycle_expanded: std::collections::HashMap::new(),
             pipeline_milestone_expanded: std::collections::HashMap::new(),
             pipeline_epic_expanded: std::collections::HashMap::new(),
@@ -6808,6 +6822,91 @@ impl CoordApp {
         issue_tree::epic_child_parents(rows, |repo, number| lookup.get(&(repo, number)).copied())
     }
 
+    /// #138: debounce window between a Board/Pipeline FILTER keystroke and
+    /// the (expensive, O(backlog)) full sidebar rebuild it would otherwise
+    /// trigger synchronously. Chosen short enough that a human pausing
+    /// between words already sees the filtered list settle, long enough
+    /// that a fast typist's whole burst coalesces into a single rebuild
+    /// instead of one per character.
+    const SEARCH_REBUILD_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(150);
+
+    /// #138: sync the Board FILTER box's own displayed text/cursor/focus
+    /// immediately on every keystroke — the part of a full
+    /// `rebuild_board_sidebar` a human would notice lag on — without paying
+    /// for the full row rebuild. Section 0 is always the FILTER form (see
+    /// `rebuild_board_sidebar`'s doc), so this never touches any row.
+    fn sync_board_search_form(&mut self) {
+        if let Some(f) = self.board_sidebar.form_mut(0) {
+            *f = self.board_search.form("board-search", "Filter issues… (#4 = number only)");
+        }
+        if let Some(s) = self.board_sidebar.sections.get_mut(0) {
+            s.form_focused = self.board_search.focused;
+        }
+    }
+
+    /// #138: Pipeline counterpart of `sync_board_search_form`.
+    fn sync_pipeline_search_form(&mut self) {
+        if let Some(f) = self.pipeline_sidebar.form_mut(0) {
+            *f = self
+                .pipeline_search
+                .form("pipeline-search", "Filter issues… (#4 = number only)");
+        }
+        if let Some(s) = self.pipeline_sidebar.sections.get_mut(0) {
+            s.form_focused = self.pipeline_search.focused;
+        }
+    }
+
+    /// #138: called by the Board FILTER's `insert_char`/`backspace` key
+    /// handlers instead of an immediate `rebuild_board_sidebar`. Keeps the
+    /// FILTER box itself responsive (`sync_board_search_form`, immediate)
+    /// while (re-)arming the debounce deadline the full rebuild waits for —
+    /// a fast typist re-arms the same deadline on every keystroke, so only
+    /// the burst's last one survives to actually fire
+    /// `flush_pending_search_rebuilds` (driven from `tick()`).
+    fn schedule_board_search_rebuild(&mut self) {
+        self.sync_board_search_form();
+        self.board_search_rebuild_due = Some(Instant::now() + Self::SEARCH_REBUILD_DEBOUNCE);
+    }
+
+    /// #138: Pipeline counterpart of `schedule_board_search_rebuild`.
+    fn schedule_pipeline_search_rebuild(&mut self) {
+        self.sync_pipeline_search_form();
+        self.pipeline_search_rebuild_due = Some(Instant::now() + Self::SEARCH_REBUILD_DEBOUNCE);
+    }
+
+    /// #138: fire any Board/Pipeline FILTER rebuild whose debounce deadline
+    /// has elapsed. Driven from `tick()`, which the live TUI runner calls
+    /// on every frame (~60Hz) regardless of input — see `ShellApp::tick`'s
+    /// doc — so a human who pauses mid-query for `SEARCH_REBUILD_DEBOUNCE`
+    /// sees the filtered list settle within about one frame of that pause.
+    /// `TuiDriver::tick()` (test-only) calls the exact same path, so a
+    /// black-box test drives the identical flush deterministically by
+    /// sleeping past `SEARCH_REBUILD_DEBOUNCE` then calling `tick()` once
+    /// (`driver.app()` is an opaque `ShellAdapter`, so a test can't
+    /// back-date the deadline field directly the way some other timer
+    /// tests in this crate do — a real, short sleep is the next best
+    /// thing). No dropped keystroke either way: whichever deadline was
+    /// armed by the *last* keystroke before the flush is what fires, and
+    /// it always reflects the query as of that keystroke since
+    /// `rebuild_*_sidebar` reads `board_search`/`pipeline_search` fresh,
+    /// not a stale snapshot taken when the deadline was armed.
+    ///
+    /// Returns whether either rebuild fired, so `tick()` can fold the
+    /// result into its own `needs_redraw` like every other periodic task.
+    fn flush_pending_search_rebuilds(&mut self) -> bool {
+        let now = Instant::now();
+        let mut redraw = false;
+        if self.board_search_rebuild_due.is_some_and(|due| now >= due) {
+            self.rebuild_board_sidebar();
+            redraw = true;
+        }
+        if self.pipeline_search_rebuild_due.is_some_and(|due| now >= due) {
+            self.rebuild_pipeline_sidebar(None);
+            redraw = true;
+        }
+        redraw
+    }
+
     /// Rebuild the Board `Sidebar` from current data.
     ///
     /// Layout:
@@ -6820,7 +6919,13 @@ impl CoordApp {
     /// status letter (R/A/D) as a right-aligned badge.  Empty groups are
     /// omitted.  Rows are filtered by `board_search` (case-insensitive
     /// substring).
+    ///
+    /// #138: also clears any still-pending debounced rebuild
+    /// (`board_search_rebuild_due`) — this rebuild is at least as fresh as
+    /// whatever that deadline would have produced, so leaving it armed
+    /// would only cause a redundant rebuild later.
     fn rebuild_board_sidebar(&mut self) {
+        self.board_search_rebuild_due = None;
         self.board_issues_cache = self.issues_by_repo();
         let grouped = &self.board_issues_cache;
 

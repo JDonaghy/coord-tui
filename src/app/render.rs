@@ -890,6 +890,11 @@ impl ShellApp for CoordApp {
         // doesn't reflect until the user moves the mouse or presses a key.
         let mut needs_redraw = self.apply_pending_data();
         needs_redraw |= self.run_periodic_work();
+        // #138: fire any Board/Pipeline FILTER rebuild whose debounce
+        // window has elapsed since the last keystroke — see
+        // `flush_pending_search_rebuilds`'s doc for why `tick()` (not the
+        // keystroke handler itself) is where that happens.
+        needs_redraw |= self.flush_pending_search_rebuilds();
         // ── #424: drive the embedded terminal PTY ──────────────────────
         // (Lazy spawn, resize-on-demand, poll-for-output.)  Performed on
         // every tick regardless of which view is active so output keeps

@@ -908,4 +908,67 @@ mod sidebar_tests {
             Some(vec![1])
         );
     }
+
+    /// Driving a single Down-arrow key against a 5,000-row Board-style
+    /// section must land well under a human-perceptible frame budget.
+    ///
+    /// This started as a throwaway probe (looping `drive_sidebar` at
+    /// N=20/1,000/5,000 and printing elapsed time) written while chasing a
+    /// scroll/arrow-key/click lag report. It found a real bug in quadraui's
+    /// own `Sidebar`/`MultiSectionView` (it lays out every tree-section row
+    /// instead of windowing to the viewport, so cost scales with total row
+    /// count — filed upstream as quadraui#3341/#3342), but neither repo had
+    /// any standing perf coverage, so nothing would have caught that
+    /// shipping, or a future regression like it on the coord-tui side. This
+    /// is that coverage: a measured latency budget, not a print statement.
+    ///
+    /// On the measured machine this takes ~4ms (debug build) and scales
+    /// close to linearly with row count (consistent with the upstream
+    /// windowing bug above, not a quadratic blowup) — 150ms leaves wide
+    /// headroom for slower/loaded CI hardware while still failing hard on a
+    /// regression that reintroduces anything like an order-of-magnitude
+    /// slowdown.
+    #[test]
+    fn down_arrow_on_a_5000_row_section_stays_under_the_latency_budget() {
+        const ROWS: u16 = 5_000;
+        const BUDGET: Duration = Duration::from_millis(150);
+
+        let backend = quadraui::tui::TuiBackend::new();
+        let mut sidebar = selection_sidebar(BOARD_SIDEBAR_ID, &defs());
+        sidebar.set_rows(0, (0..ROWS).map(row).collect());
+        sidebar.active_section = Some(0);
+        if let Some(t) = sidebar.tree_mut(0) {
+            t.selected_path = Some(vec![0]);
+        }
+        let mut state = SidebarState::default();
+        let event = UiEvent::KeyPressed {
+            key: Key::Named(NamedKey::Down),
+            modifiers: Modifiers::default(),
+            repeat: false,
+        };
+
+        let start = Instant::now();
+        let handled = drive_sidebar(
+            &mut sidebar,
+            &mut state,
+            &event,
+            &backend,
+            Rect::new(0.0, 0.0, 30.0, 20.0),
+        );
+        let elapsed = start.elapsed();
+
+        // The key still has to actually move the selection — a windowed
+        // implementation that silently no-ops past some row cap would
+        // "pass" the budget for the wrong reason.
+        assert!(!matches!(handled, Handled::Ignored));
+        assert_eq!(
+            sidebar.tree(0).and_then(|t| t.selected_path.clone()),
+            Some(vec![1])
+        );
+        assert!(
+            elapsed < BUDGET,
+            "Down-arrow on a {ROWS}-row sidebar section took {elapsed:?}, \
+             over the {BUDGET:?} latency budget (see quadraui#3341/#3342)"
+        );
+    }
 }

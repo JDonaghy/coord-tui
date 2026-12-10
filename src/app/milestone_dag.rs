@@ -396,6 +396,17 @@ impl<'a> DagNodeIndexes<'a> {
             .collect();
         Self { open_issue_by_key, workable_issue_keys }
     }
+
+    /// #136: `open_issue_by_key` exposed read-only — lets a caller that
+    /// already built a `DagNodeIndexes` for `build_dag_nodes_indexed` reuse
+    /// the SAME index for an unrelated `open_issues` label lookup (e.g.
+    /// `pipeline.rs`'s `queued_child_numbers_indexed`), instead of building
+    /// a second `(repo, number) -> OpenIssue` map from scratch for it.
+    pub(crate) fn labels_for(&self, repo_name: &str, number: u64) -> Option<&'a [String]> {
+        self.open_issue_by_key
+            .get(&(repo_name, number))
+            .map(|oi| oi.labels.as_slice())
+    }
 }
 
 /// #134: the indexed counterpart of `build_dag_nodes` — same node-state

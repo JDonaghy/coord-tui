@@ -46084,6 +46084,37 @@ Milestone tracking issue.
         );
     }
 
+    /// #136: `pipeline_lifecycle_section_indexed` must agree with the
+    /// un-indexed `pipeline_lifecycle_section` for both an epic (the
+    /// `epic_lifecycle_section_indexed` branch, resolved through
+    /// `children_lookup`/`DagNodeIndexes`) and a plain issue (the
+    /// `has_work_assignment` fallback, which reads `self.data.assignments`
+    /// directly either way) — the two code paths this issue's `_indexed`
+    /// counterparts must not silently diverge from the originals they
+    /// amortize.
+    #[test]
+    fn pipeline_lifecycle_section_indexed_matches_unindexed() {
+        let app = make_epic_liveness_app();
+        let children_lookup = app.epic_children_lookup();
+        let dag_indexes = milestone_dag::DagNodeIndexes::build(
+            &app.data.open_issues,
+            &app.data.assignments,
+        );
+
+        for number in [100u64, 101u64, 102u64] {
+            let issue = app
+                .pipeline_issues
+                .iter()
+                .find(|i| i.number == number)
+                .unwrap_or_else(|| panic!("#{number} must be in pipeline_issues"));
+            assert_eq!(
+                app.pipeline_lifecycle_section_indexed(issue, &children_lookup, &dag_indexes),
+                app.pipeline_lifecycle_section(issue),
+                "#{number}: indexed/unindexed lifecycle section must agree",
+            );
+        }
+    }
+
     /// #795: `work_order_node_for` finds the correct node by (repo, issue_number).
     #[test]
     fn work_order_node_for_returns_correct_node() {

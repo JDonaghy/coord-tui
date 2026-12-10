@@ -64,6 +64,7 @@ pub fn make_test_app(data: BoardData) -> CoordApp {
         board_sidebar_state: Default::default(),
         board_repo_names: Vec::new(),
         board_issues_cache: Vec::new(),
+        board_sidebar_last_fingerprint: None,
         has_proposals_section: false,
         machine_sel: 0,
         machine_scroll: 0,

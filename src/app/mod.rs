@@ -2476,6 +2476,14 @@ pub struct CoordApp {
     board_repo_names: Vec<String>,
     /// Cached result of `issues_by_repo()`. Rebuilt on `rebuild_board_sidebar()`.
     board_issues_cache: Vec<(String, Vec<IssueGroup>)>,
+    /// #139: the `board_sidebar_fingerprint` (`app/data.rs`) of the data a
+    /// Board sidebar rebuild last ran against. `apply_pending_data` compares
+    /// each incoming tick's fingerprint against this and skips
+    /// `rebuild_board_sidebar()` entirely when they match — an idle board's
+    /// 5s auto-refresh cadence was otherwise rebuilding the full sidebar
+    /// every tick for a payload identical to what's already on screen.
+    /// `None` before the first rebuild ever runs, so that one always fires.
+    board_sidebar_last_fingerprint: Option<u64>,
     /// True when a PROPOSALS section is prepended to the sidebar.
     has_proposals_section: bool,
     /// Selected machine index in the Machines view.
@@ -4503,6 +4511,7 @@ impl CoordApp {
             board_sidebar_state: Default::default(),
             board_repo_names: Vec::new(),
             board_issues_cache: Vec::new(),
+            board_sidebar_last_fingerprint: None,
             has_proposals_section: false,
             machine_sel: 0,
             machine_scroll: 0,
@@ -6295,7 +6304,16 @@ impl CoordApp {
                             .insert(machine.name.clone(), Instant::now());
                     }
                 }
-                self.rebuild_board_sidebar();
+                // #139: skip the Board sidebar rebuild when this tick's
+                // fingerprint matches the one the last rebuild ran against —
+                // see `board_sidebar_fingerprint` (`app/data.rs`)'s doc
+                // comment for exactly what's covered and why a false
+                // "changed" verdict is the only safe way to err.
+                let sidebar_fp = board_sidebar_fingerprint(&self.data);
+                if self.board_sidebar_last_fingerprint != Some(sidebar_fp) {
+                    self.rebuild_board_sidebar();
+                    self.board_sidebar_last_fingerprint = Some(sidebar_fp);
+                }
                 // #1326: reconcile the Project/Workspace model against the
                 // repos this tick just confirmed exist (drops stale repos,
                 // derives a first-run default) — see `sync_workspace_repos`

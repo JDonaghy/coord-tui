@@ -8743,6 +8743,14 @@ impl CoordApp {
         // `board_milestones_for_repo` and `rebuild_board_sidebar`
         // so the path this function produces matches what the click handler resolves to.
         let milestones = self.board_milestones_for_repo(&cache, repo, true);
+        // #134: indexed once for the whole walk below. This runs inside
+        // `rebuild_board_sidebar`'s previous-selection restore, so a per-row
+        // `epic_child_rows_for` (which re-indexes `epic_children`,
+        // `open_issues` and `assignments` on every call) made every rebuild
+        // O(backlog × backlog).
+        let children_lookup = Self::epic_children_lookup_from(&self.data.epic_children);
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         for (milestone_idx, (_, _, group_issues)) in milestones.iter().enumerate() {
             for (issue_idx, (_, g)) in group_issues.iter().enumerate() {
                 if g.issue_number == issue_number {
@@ -8757,7 +8765,12 @@ impl CoordApp {
                 // `board_globally_nested_children`) rather than a flat row
                 // of its own. Fall back to a depth-3 path pointing at the
                 // nested child before giving up on this repo.
-                let children = self.epic_child_rows_for(repo, g.issue_number);
+                let children = Self::epic_child_rows_for_indexed(
+                    repo,
+                    g.issue_number,
+                    &children_lookup,
+                    &dag_indexes,
+                );
                 if let Some(child_idx) = children.iter().position(|c| c.number == issue_number) {
                     self.board_sidebar.active_section = Some(section_idx);
                     if let Some(t) = self.board_sidebar.tree_mut(section_idx) {

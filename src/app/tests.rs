@@ -9178,6 +9178,95 @@
         );
     }
 
+    /// #139 review follow-up: the fingerprint must catch a change to a
+    /// single `Assignment` field — `branch`/`review_verdict` — even when
+    /// `status` itself (the field the original fingerprint hashed) does not
+    /// change. These are exactly the fields the Board detail pane
+    /// (`branch`) and the kanban "R" badge (`review_verdict`) read straight
+    /// off the cached `IssueGroup.assignments` copy, so a missed change here
+    /// would leave both stale.
+    #[test]
+    fn apply_pending_data_detects_field_only_change_in_existing_assignment() {
+        fn open_issue(number: u64) -> OpenIssue {
+            OpenIssue {
+                repo_name: "repo-a".to_string(),
+                number,
+                title: "Issue".to_string(),
+                body: String::new(),
+                state: "open".to_string(),
+                labels: Vec::new(),
+                milestone_number: None,
+                milestone_title: None,
+                body_truncated: false,
+                body_len: None,
+                synced_at: None,
+                state_reason: String::new(),
+            }
+        }
+        fn seed_board_data(branch: Option<&str>, review_verdict: Option<&str>) -> BoardData {
+            let mut a = make_assignment_typed("running", 1, "repo-a", Some("work"));
+            a.branch = branch.map(|s| s.to_string());
+            a.review_verdict = review_verdict.map(|s| s.to_string());
+            BoardData {
+                machines: vec![Machine {
+                    name: "m1".to_string(),
+                    host: String::new(),
+                    reachable: true,
+                    active_count: 0,
+                    repos: vec!["repo-a".to_string()],
+                    version: None,
+                    worktree_bytes: 0,
+                }],
+                assignments: vec![a],
+                open_issues: vec![open_issue(1)],
+                ..BoardData::default()
+            }
+        }
+
+        let mut app = make_test_app(BoardData::default());
+
+        // First tick: no branch/verdict yet.
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        tx1.send(seed_board_data(None, None)).unwrap();
+        app.pending_data = Some(rx1);
+        assert!(app.apply_pending_data(), "first tick must be consumed");
+        let group = app
+            .board_issue_group_for("repo-a", 1)
+            .expect("issue #1 must be in the cache after the first rebuild");
+        assert_eq!(group.assignments[0].branch, None);
+        let badges = kanban_stage_badges(group);
+        assert_eq!(
+            badges.iter().find(|b| b.label == "R").map(|b| b.status),
+            Some(BadgeStatus::Pending),
+            "no review_verdict yet -> Pending",
+        );
+
+        // Second tick: `status` is still "running" (unchanged), but `branch`
+        // and `review_verdict` are now populated. A fingerprint keyed only
+        // on `status` would wrongly call this tick identical and skip the
+        // rebuild, leaving both stale.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        tx2.send(seed_board_data(Some("issue-1-fix"), Some("request-changes"))).unwrap();
+        app.pending_data = Some(rx2);
+        assert!(app.apply_pending_data(), "second tick must be consumed");
+        let group = app
+            .board_issue_group_for("repo-a", 1)
+            .expect("issue #1 must still be in the cache");
+        assert_eq!(
+            group.assignments[0].branch.as_deref(),
+            Some("issue-1-fix"),
+            "#139: a branch-only change (status unchanged) must still trigger a rebuild \
+             so the Board detail pane does not show the stale branch",
+        );
+        let badges = kanban_stage_badges(group);
+        assert_eq!(
+            badges.iter().find(|b| b.label == "R").map(|b| b.status),
+            Some(BadgeStatus::Warning),
+            "#139: a review_verdict-only change (status unchanged) must still trigger a \
+             rebuild so the kanban R badge does not show a stale verdict",
+        );
+    }
+
     // ── #290: sidebar dedup during open→closed transition ────────────────
 
     #[test]

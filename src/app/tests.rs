@@ -43508,6 +43508,98 @@ Milestone tracking issue.
         );
     }
 
+    /// #134 review: `epic_child_rows_for_indexed` — the pre-built-index fast
+    /// path `rebuild_board_sidebar`'s row loop and `compute_epic_nesting` now
+    /// use instead of calling `epic_child_rows_for` once per epic — must
+    /// agree with `epic_child_rows_for`'s own one-off (re-indexed-per-call)
+    /// result for the SAME `(repo, issue)`.
+    ///
+    /// Covers the two correctness traps a naive index would hit:
+    /// - **multi-repo**: "api" and "web" each have their own tracking issue
+    ///   #200 AND their own child #201 — `DagNodeIndexes`/
+    ///   `epic_children_lookup` are keyed by `(repo, number)`, not bare
+    ///   `number`, so neither repo's assignment/open-issue state may leak
+    ///   into the other's resolved rows.
+    /// - **scoping assignment**: "web"#201's only assignment is a
+    ///   `refinement` conversation, which is NOT a workable pipeline type —
+    ///   it must leave the node `Ready`, not promote it to `InFlight`.
+    #[test]
+    fn epic_child_rows_for_indexed_matches_unindexed_across_repos_and_scoping_assignments() {
+        let data = BoardData {
+            open_issues: vec![
+                make_open_issue("api", 200, "api epic", "", &["epic"], "open", None, None),
+                make_open_issue("api", 201, "api child ready", "", &[], "open", None, None),
+                make_open_issue("api", 202, "api child in-flight", "", &[], "open", None, None),
+                make_open_issue("web", 200, "web epic", "", &["epic"], "open", None, None),
+                make_open_issue("web", 201, "web child scoped", "", &[], "open", None, None),
+            ],
+            assignments: vec![
+                // api#202 has a genuine WORK assignment — must resolve InFlight.
+                make_assignment_typed("running", 202, "api", Some("work")),
+                // web#201 has only a scoping REFINEMENT conversation — must
+                // stay Ready. Also proves the shared `DagNodeIndexes` doesn't
+                // let this leak into api#201/#202, despite "api" and "web"
+                // sharing bare issue numbers.
+                make_assignment_typed("running", 201, "web", Some("refinement")),
+            ],
+            epic_children: vec![
+                EpicChildren {
+                    repo_name: "api".to_string(),
+                    tracking_issue: 200,
+                    children: vec![
+                        EpicChild { number: 201, state: "open".to_string() },
+                        EpicChild { number: 202, state: "open".to_string() },
+                    ],
+                },
+                EpicChildren {
+                    repo_name: "web".to_string(),
+                    tracking_issue: 200,
+                    children: vec![EpicChild { number: 201, state: "open".to_string() }],
+                },
+            ],
+            ..BoardData::default()
+        };
+        let app = make_test_app(data);
+
+        let lookup = app.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&app.data.open_issues, &app.data.assignments);
+
+        for (repo, tracking_issue) in [("api", 200), ("web", 200)] {
+            let indexed =
+                CoordApp::epic_child_rows_for_indexed(repo, tracking_issue, &lookup, &dag_indexes);
+            let unindexed = app.epic_child_rows_for(repo, tracking_issue);
+            assert_eq!(
+                indexed.len(),
+                unindexed.len(),
+                "repo {repo}: indexed/unindexed row count mismatch"
+            );
+            for (i, (a, b)) in indexed.iter().zip(unindexed.iter()).enumerate() {
+                assert_eq!(a.number, b.number, "repo {repo} row {i}: number mismatch");
+                assert_eq!(a.title, b.title, "repo {repo} row {i}: title mismatch");
+                assert_eq!(a.state, b.state, "repo {repo} row {i}: state mismatch");
+            }
+        }
+
+        let api_rows = app.epic_child_rows_for("api", 200);
+        let api_201 = api_rows.iter().find(|r| r.number == 201).expect("api#201 present");
+        assert_eq!(api_201.state, NodeState::Ready, "api#201 has no assignment at all");
+        let api_202 = api_rows.iter().find(|r| r.number == 202).expect("api#202 present");
+        assert_eq!(
+            api_202.state,
+            NodeState::InFlight,
+            "api#202 has a genuine 'work' assignment"
+        );
+
+        let web_rows = app.epic_child_rows_for("web", 200);
+        let web_201 = web_rows.iter().find(|r| r.number == 201).expect("web#201 present");
+        assert_eq!(
+            web_201.state,
+            NodeState::Ready,
+            "web#201's only assignment is a scoping 'refinement' conversation — must not promote to InFlight"
+        );
+    }
+
     /// #1270 TuiDriver black-box: the Kanban board marks an epic card and
     /// attributes its children to it via the card `hint`, instead of every
     /// issue rendering as an unlabelled loose card.

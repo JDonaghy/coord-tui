@@ -6943,6 +6943,15 @@ impl CoordApp {
         // row-emission loop can skip a child's flat sibling row wherever it
         // would otherwise render, mirroring `pipeline_globally_nested_children`.
         let globally_nested = self.board_globally_nested_children();
+        // #134: both indexed ONCE (O(epics) and O(open_issues + assignments)
+        // respectively) up front, then threaded through
+        // `epic_child_rows_for_indexed` inside the row loop below — every
+        // epic row in the WHOLE backlog used to pay its own O(epics) +
+        // O(open_issues + assignments) rebuild of these via
+        // `epic_child_rows_for`, making a Board rebuild O(backlog × epics).
+        let board_children_lookup = Self::epic_children_lookup_from(&self.data.epic_children);
+        let board_dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         // #1270: rendered epic rows' `(section_idx, path)` → `board_epic_expanded`
         // key, collected across every repo section then assigned to
         // `self.board_epic_row_keys` once the loop below releases its &self
@@ -7068,7 +7077,12 @@ impl CoordApp {
                             // DAG-state computation and row-building the
                             // Pipeline panel uses, per this issue's "Board
                             // and Pipeline don't drift" ask.
-                            let children = self.epic_child_rows_for(repo, g.issue_number);
+                            let children = Self::epic_child_rows_for_indexed(
+                                repo,
+                                g.issue_number,
+                                &board_children_lookup,
+                                &board_dag_indexes,
+                            );
                             let epic = if children.is_empty() {
                                 None
                             } else {

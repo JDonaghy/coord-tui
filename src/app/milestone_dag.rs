@@ -349,32 +349,63 @@ pub(crate) fn build_dag_nodes(
     open_issues: &[OpenIssue],
     assignments: &[Assignment],
 ) -> Vec<MilestoneDagNode> {
-    // #134: index `open_issues`/`assignments` ONCE per call (each O(n)) rather
-    // than re-scanning them with a `.find()`/`.any()` per `work_order` node
-    // below — the un-indexed version was O(work_order.len() × (open_issues.len()
-    // + assignments.len())), which is the dominant cost of a Board-sidebar
-    // rebuild once an epic has more than a handful of children against a
-    // large backlog.
-    let open_issue_by_number: std::collections::HashMap<u64, &OpenIssue> = open_issues
-        .iter()
-        .filter(|oi| oi.repo_name == repo_name)
-        .map(|oi| (oi.number, oi))
-        .collect();
-    // #1287/#1553: same `is_workable_type` + `effective_issue_number` predicate
-    // as before, just pre-computed into a lookup set instead of re-walking
-    // `assignments` for every node.
-    let workable_issue_numbers: std::collections::HashSet<u64> = assignments
-        .iter()
-        .filter(|a| {
-            a.repo == repo_name
-                && a.assignment_type.as_deref().map(is_workable_type).unwrap_or(true)
-        })
-        .map(|a| a.effective_issue_number())
-        .collect();
+    // #134: a one-off caller (tests, a single-epic resolution) builds its own
+    // throwaway indexes here. A caller resolving MANY epics per pass — the
+    // Board-sidebar row loop, `compute_epic_nesting` — should build
+    // `DagNodeIndexes` ONCE and go through `build_dag_nodes_indexed` instead,
+    // so the O(open_issues + assignments) index build amortizes across every
+    // epic rather than repeating per epic.
+    let indexes = DagNodeIndexes::build(open_issues, assignments);
+    build_dag_nodes_indexed(work_order, repo_name, &indexes)
+}
 
+/// #134: `open_issues`/`assignments` indexed ONCE, globally (keyed by
+/// `(repo_name, number)` rather than pre-filtered to one repo) — so a single
+/// O(open_issues + assignments) build amortizes across every epic a caller
+/// resolves in one pass, instead of `build_dag_nodes` re-scanning both slices
+/// from scratch per epic. See `build_dag_nodes_indexed`.
+pub(crate) struct DagNodeIndexes<'a> {
+    open_issue_by_key: std::collections::HashMap<(&'a str, u64), &'a OpenIssue>,
+    workable_issue_keys: std::collections::HashSet<(&'a str, u64)>,
+}
+
+impl<'a> DagNodeIndexes<'a> {
+    pub(crate) fn build(open_issues: &'a [OpenIssue], assignments: &'a [Assignment]) -> Self {
+        // `entry().or_insert()`, not `collect()`: keeps the FIRST entry for a
+        // duplicate `(repo, number)` key, matching the `.find()` this
+        // replaces — `collect()`/`insert()` would silently keep the LAST one
+        // instead.
+        let mut open_issue_by_key: std::collections::HashMap<(&str, u64), &OpenIssue> =
+            std::collections::HashMap::new();
+        for oi in open_issues {
+            open_issue_by_key.entry((oi.repo_name.as_str(), oi.number)).or_insert(oi);
+        }
+        // #1287/#1553: same `is_workable_type` + `effective_issue_number`
+        // predicate as before, just pre-computed into a lookup set instead of
+        // re-walking `assignments` per node. A `HashSet` has no first/last
+        // distinction on a duplicate key, so no `collect()` trap here.
+        let workable_issue_keys: std::collections::HashSet<(&str, u64)> = assignments
+            .iter()
+            .filter(|a| a.assignment_type.as_deref().map(is_workable_type).unwrap_or(true))
+            .map(|a| (a.repo.as_str(), a.effective_issue_number()))
+            .collect();
+        Self { open_issue_by_key, workable_issue_keys }
+    }
+}
+
+/// #134: the indexed counterpart of `build_dag_nodes` — same node-state
+/// computation, but reads `open_issues`/`assignments` through a
+/// pre-built [`DagNodeIndexes`] instead of re-indexing them. Use this when
+/// resolving more than one epic per pass; `build_dag_nodes` is the
+/// build-the-index-and-call-this-once wrapper for a single-epic caller.
+pub(crate) fn build_dag_nodes_indexed(
+    work_order: &[WorkOrderNode],
+    repo_name: &str,
+    indexes: &DagNodeIndexes<'_>,
+) -> Vec<MilestoneDagNode> {
     let terminal: std::collections::HashSet<u64> = work_order
         .iter()
-        .filter(|n| match open_issue_by_number.get(&n.issue_number) {
+        .filter(|n| match indexes.open_issue_by_key.get(&(repo_name, n.issue_number)) {
             Some(oi) => oi.state == "closed",
             None => true, // aged out of the sync cache ⇒ presumed closed/done.
         })
@@ -384,10 +415,10 @@ pub(crate) fn build_dag_nodes(
     work_order
         .iter()
         .map(|n| {
-            let found = open_issue_by_number.get(&n.issue_number).copied();
+            let found = indexes.open_issue_by_key.get(&(repo_name, n.issue_number)).copied();
             let state = if terminal.contains(&n.issue_number) {
                 NodeState::Done
-            } else if workable_issue_numbers.contains(&n.issue_number) {
+            } else if indexes.workable_issue_keys.contains(&(repo_name, n.issue_number)) {
                 // #1287: widen InFlight from "has a *running* assignment" to "has
                 // ANY workable assignment" — a child whose work has completed but
                 // whose issue is still open (Test/Review/Merge pending, no live
@@ -1587,6 +1618,40 @@ Not part of the block.
         assert_eq!(nodes[1].state, NodeState::InFlight);
         assert_eq!(nodes[2].state, NodeState::Blocked(vec![2]));
         assert_eq!(nodes[3].state, NodeState::Ready);
+    }
+
+    /// #134: `DagNodeIndexes` is keyed by `(repo_name, number)`, not bare
+    /// `number` — a single index built across TWO repos that happen to
+    /// share an issue number must resolve each repo's `build_dag_nodes_indexed`
+    /// call against only its OWN open-issue state and assignments, same as
+    /// if each repo had called the un-indexed `build_dag_nodes` separately.
+    #[test]
+    fn build_dag_nodes_indexed_does_not_cross_pollinate_between_repos() {
+        let open_issues = vec![
+            issue("repo-a", 1, "A's issue", "closed", &[]),
+            issue("repo-b", 1, "B's issue", "open", &[]),
+        ];
+        // Only repo-a's #1 has a workable assignment.
+        let assignments = vec![make_assignment_typed("repo-a", 1, "running", Some("work"))];
+        let indexes = DagNodeIndexes::build(&open_issues, &assignments);
+        let work_order = vec![WorkOrderNode { issue_number: 1, group: None, after: vec![] }];
+
+        let a_nodes = build_dag_nodes_indexed(&work_order, "repo-a", &indexes);
+        let b_nodes = build_dag_nodes_indexed(&work_order, "repo-b", &indexes);
+
+        // repo-a#1 is closed, so it's Done regardless of the assignment.
+        assert_eq!(a_nodes[0].state, NodeState::Done);
+        assert_eq!(a_nodes[0].title, "A's issue");
+        // repo-b#1 is open with no assignment of its OWN — repo-a's
+        // workable assignment on the SAME bare number must not leak in.
+        assert_eq!(b_nodes[0].state, NodeState::Ready);
+        assert_eq!(b_nodes[0].title, "B's issue");
+
+        // Must match what the un-indexed `build_dag_nodes` computes per repo.
+        let a_unindexed = build_dag_nodes(&work_order, "repo-a", &open_issues, &assignments);
+        let b_unindexed = build_dag_nodes(&work_order, "repo-b", &open_issues, &assignments);
+        assert_eq!(a_nodes[0].state, a_unindexed[0].state);
+        assert_eq!(b_nodes[0].state, b_unindexed[0].state);
     }
 
     /// #771 review finding 1: an issue absent from the local open-issues

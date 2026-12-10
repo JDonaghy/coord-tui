@@ -3133,20 +3133,12 @@ impl CoordApp {
     /// so the Board panel — whose `IssueGroup` rows carry a bare
     /// `(repo, issue_number)`, not a `PipelineIssue`/`coord_repo` — can
     /// resolve the same `data.epic_children` seam without depending on the
-    /// Pipeline-only type. `epic_children_for` is now a thin wrapper over
-    /// this.
+    /// Pipeline-only type. `epic_children_for` is a thin wrapper over this.
     ///
-    /// O(epics) linear `find_map` — deliberately NOT cached. Every call
-    /// site reachable without a preceding `rebuild_board_sidebar`/
-    /// `rebuild_pipeline_sidebar` pass (plenty of pure-helper unit tests
-    /// call this directly against a freshly built `CoordApp` fixture) needs
-    /// a correct answer regardless of call order, and `data.epic_children`
-    /// is normally small (one entry per epic, not per backlog issue) — this
-    /// scan is cheap *by itself*. What is NOT cheap is calling it once per
-    /// row of the WHOLE backlog, which is exactly what
-    /// `board_globally_nested_children`/`board_epic_child_parents` used to
-    /// do; see `Self::epic_children_lookup` for the indexed fast path those
-    /// two now use instead.
+    /// O(epics) linear `find_map` — fine for a one-off single-issue lookup.
+    /// A caller resolving many issues per pass should use
+    /// `Self::epic_children_lookup` instead, which indexes `data.epic_children`
+    /// once and amortizes across every lookup.
     pub(crate) fn epic_children_for_repo_issue(
         &self,
         repo_name: &str,
@@ -3178,10 +3170,29 @@ impl CoordApp {
     /// build amortizes across every one of them (`board_globally_nested_children`/
     /// `board_epic_child_parents`, each O(backlog) rows per Board rebuild).
     pub(crate) fn epic_children_lookup(&self) -> std::collections::HashMap<(&str, u64), &[EpicChild]> {
+        Self::epic_children_lookup_from(&self.data.epic_children)
+    }
+
+    /// #134: the `&self`-free core of `epic_children_lookup` — takes the
+    /// `epic_children` slice directly rather than a whole `&self`, so a
+    /// caller that needs the lookup held alongside OTHER borrows of `self`
+    /// (e.g. `rebuild_board_sidebar`'s row loop, which also needs `&mut
+    /// self.board_sidebar` later in the same pass) borrows only this one
+    /// field — `self.epic_children_lookup()`'s signature ties its result's
+    /// lifetime to the whole `&self`, which the borrow checker then holds
+    /// for as long as the result lives, blocking any later `&mut self` use.
+    pub(crate) fn epic_children_lookup_from(
+        epic_children: &[EpicChildren],
+    ) -> std::collections::HashMap<(&str, u64), &[EpicChild]> {
         let mut map = std::collections::HashMap::new();
-        for ec in &self.data.epic_children {
+        for ec in epic_children {
             if !ec.children.is_empty() {
-                map.insert((ec.repo_name.as_str(), ec.tracking_issue), ec.children.as_slice());
+                // `entry().or_insert()`, not `insert()`: keeps the FIRST
+                // match for a duplicate `(repo, tracking_issue)` key, same as
+                // the `find_map` in `epic_children_for_repo_issue` this
+                // amortizes — `insert()` would silently keep the LAST one.
+                map.entry((ec.repo_name.as_str(), ec.tracking_issue))
+                    .or_insert(ec.children.as_slice());
             }
         }
         map
@@ -3199,8 +3210,17 @@ impl CoordApp {
     /// identically here since `open_issues` is the same cache regardless of
     /// whether child *membership* came from the `## Work order` block or
     /// the #1195 API-sourced `children` list.
+    ///
+    /// #134: `issue_idxs` is usually a whole lifecycle-section bucket, so
+    /// this resolves MANY epics per call — the `epic_children_lookup`/
+    /// `DagNodeIndexes` indexes are built ONCE up front and threaded through
+    /// `epic_child_rows_for_indexed` rather than letting `epic_child_rows_for`
+    /// rebuild them from scratch per epic.
     pub(crate) fn compute_epic_nesting(&self, issue_idxs: &[usize]) -> EpicNesting {
         let mut nesting = EpicNesting::default();
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
         for &idx in issue_idxs {
             let Some(issue) = self.pipeline_issues.get(idx) else {
                 continue;
@@ -3208,7 +3228,12 @@ impl CoordApp {
             let Some(repo_name) = issue.coord_repo.as_deref() else {
                 continue;
             };
-            let rows = self.epic_child_rows_for(repo_name, issue.number);
+            let rows = Self::epic_child_rows_for_indexed(
+                repo_name,
+                issue.number,
+                &children_lookup,
+                &dag_indexes,
+            );
             if rows.is_empty() {
                 continue;
             }
@@ -3227,8 +3252,32 @@ impl CoordApp {
     /// exact same DAG-state computation instead of re-deriving it, per this
     /// issue's "Board and Pipeline don't drift" ask. Empty when `issue_number`
     /// isn't an epic or carries no `## Sub-issues` children.
+    ///
+    /// #134: a one-off wrapper — builds its own `epic_children_lookup`/
+    /// `DagNodeIndexes` fresh, then delegates to `epic_child_rows_for_indexed`.
+    /// A caller resolving MANY epics per pass (`compute_epic_nesting`, the
+    /// Board sidebar's row loop) should build those indexes once and call
+    /// `epic_child_rows_for_indexed` directly instead of going through this.
     pub(crate) fn epic_child_rows_for(&self, repo_name: &str, issue_number: u64) -> Vec<EpicChildRow> {
-        let Some(children) = self.epic_children_for_repo_issue(repo_name, issue_number) else {
+        let children_lookup = self.epic_children_lookup();
+        let dag_indexes =
+            milestone_dag::DagNodeIndexes::build(&self.data.open_issues, &self.data.assignments);
+        Self::epic_child_rows_for_indexed(repo_name, issue_number, &children_lookup, &dag_indexes)
+    }
+
+    /// #134: the indexed counterpart of `epic_child_rows_for` — same
+    /// DAG-computed child rows, but resolves the epic's children and the
+    /// Done/InFlight/Ready state through pre-built `children_lookup`/
+    /// `dag_indexes` instead of re-indexing `data.epic_children`/
+    /// `data.open_issues`/`data.assignments` on every call. Use this from
+    /// any loop that resolves more than one epic per pass.
+    pub(crate) fn epic_child_rows_for_indexed(
+        repo_name: &str,
+        issue_number: u64,
+        children_lookup: &std::collections::HashMap<(&str, u64), &[EpicChild]>,
+        dag_indexes: &milestone_dag::DagNodeIndexes<'_>,
+    ) -> Vec<EpicChildRow> {
+        let Some(children) = children_lookup.get(&(repo_name, issue_number)).copied() else {
             return Vec::new();
         };
         let work_order: Vec<WorkOrderNode> = children
@@ -3239,12 +3288,7 @@ impl CoordApp {
                 after: Vec::new(),
             })
             .collect();
-        let nodes = build_dag_nodes(
-            &work_order,
-            repo_name,
-            &self.data.open_issues,
-            &self.data.assignments,
-        );
+        let nodes = build_dag_nodes_indexed(&work_order, repo_name, dag_indexes);
         nodes
             .into_iter()
             .map(|n| EpicChildRow {
@@ -3380,7 +3424,13 @@ impl CoordApp {
     /// copies. What stays Pipeline-specific — deliberately — is the filter
     /// above: only the Pipeline honours `pipeline_dismissed`, so only the
     /// Pipeline's row stream applies it.
+    ///
+    /// #134: builds `epic_children_lookup()` ONCE (O(epics)) up front rather
+    /// than resolving each of the `rows` below (one per issue in the WHOLE
+    /// pipeline) through a fresh O(epics) scan — same fix as
+    /// `board_globally_nested_children`'s, for the same reason.
     pub(crate) fn pipeline_globally_nested_children(&self) -> std::collections::HashSet<(String, u64)> {
+        let lookup = self.epic_children_lookup();
         let rows = self.pipeline_issues.iter().filter_map(|issue| {
             let repo_name = issue.coord_repo.as_deref()?;
             if self
@@ -3394,9 +3444,7 @@ impl CoordApp {
             }
             Some((repo_name, issue.number))
         });
-        issue_tree::nested_children(rows, |repo, number| {
-            self.epic_children_for_repo_issue(repo, number)
-        })
+        issue_tree::nested_children(rows, |repo, number| lookup.get(&(repo, number)).copied())
     }
 
     /// #1253: true when `issue` is nested under some epic elsewhere in the

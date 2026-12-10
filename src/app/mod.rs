@@ -6755,16 +6755,20 @@ impl CoordApp {
     /// #12: the walk is `issue_tree::nested_children`, shared with the
     /// Pipeline and Kanban copies; only the `board_search` gate on the parent
     /// row is Board-specific.
+    ///
+    /// #134: builds `epic_children_lookup()` ONCE (O(epics)) up front rather
+    /// than resolving each of the `rows` below (one per issue in the WHOLE
+    /// backlog) through a fresh O(epics) scan — that per-row scan is what
+    /// made a Board rebuild O(backlog × epics).
     fn board_globally_nested_children(&self) -> std::collections::HashSet<(String, u64)> {
+        let lookup = self.epic_children_lookup();
         let rows = self.board_issues_cache.iter().flat_map(|(repo, issues)| {
             issues
                 .iter()
                 .filter(|g| self.board_search.matches(g.issue_number, &g.issue_title))
                 .map(move |g| (repo.as_str(), g.issue_number))
         });
-        issue_tree::nested_children(rows, |repo, number| {
-            self.epic_children_for_repo_issue(repo, number)
-        })
+        issue_tree::nested_children(rows, |repo, number| lookup.get(&(repo, number)).copied())
     }
 
     /// #1270: true when `g` (in `repo`) is nested under some epic elsewhere
@@ -6792,13 +6796,16 @@ impl CoordApp {
     /// #12: same `issue_tree::epic_child_parents` walk as the suppression
     /// sets above — the *only* difference between them is the row stream fed
     /// in, which is exactly what the comment above says it should be.
+    ///
+    /// #134: see `board_globally_nested_children`'s doc comment — same
+    /// build-the-lookup-once-per-call fix, for the same O(backlog × epics)
+    /// reason (this is `build_kanban_model`'s O(backlog)-row walk).
     fn board_epic_child_parents(&self) -> std::collections::HashMap<(String, u64), u64> {
+        let lookup = self.epic_children_lookup();
         let rows = self.board_issues_cache.iter().flat_map(|(repo, issues)| {
             issues.iter().map(move |g| (repo.as_str(), g.issue_number))
         });
-        issue_tree::epic_child_parents(rows, |repo, number| {
-            self.epic_children_for_repo_issue(repo, number)
-        })
+        issue_tree::epic_child_parents(rows, |repo, number| lookup.get(&(repo, number)).copied())
     }
 
     /// Rebuild the Board `Sidebar` from current data.

@@ -43475,6 +43475,39 @@ Milestone tracking issue.
         );
     }
 
+    /// #134: `epic_children_for_repo_issue` must resolve correctly after
+    /// `data.epic_children` is swapped for a DIFFERENT tracking issue's
+    /// children of the same `Vec` length (one epic closes, a different one
+    /// opens, in the same refresh) — the shape a length-only staleness
+    /// fingerprint would conflate with "unchanged" (considered and rejected
+    /// for exactly this reason; see `epic_children_lookup`'s doc comment).
+    #[test]
+    fn epic_children_for_repo_issue_reflects_a_same_length_swap_after_rebuild() {
+        let mut app = make_board_epic_nesting_app();
+        // Sanity: the fixture's one `EpicChildren` entry is keyed on #200.
+        assert_eq!(
+            app.epic_children_for_repo_issue("api", 200).map(|c| c.len()),
+            Some(2)
+        );
+        assert!(app.epic_children_for_repo_issue("api", 205).is_none());
+
+        // Swap to a single entry (same `len() == 1`) for a DIFFERENT
+        // tracking issue — #205 instead of #200 — so the length fingerprint
+        // alone cannot tell the two states apart.
+        app.data.epic_children = vec![EpicChildren {
+            repo_name: "api".to_string(),
+            tracking_issue: 205,
+            children: vec![EpicChild { number: 201, state: "open".to_string() }],
+        }];
+        app.rebuild_board_sidebar();
+
+        assert!(app.epic_children_for_repo_issue("api", 200).is_none());
+        assert_eq!(
+            app.epic_children_for_repo_issue("api", 205).map(|c| c.len()),
+            Some(1)
+        );
+    }
+
     /// #1270 TuiDriver black-box: the Kanban board marks an epic card and
     /// attributes its children to it via the card `hint`, instead of every
     /// issue rendering as an unlabelled loose card.

@@ -3135,6 +3135,18 @@ impl CoordApp {
     /// resolve the same `data.epic_children` seam without depending on the
     /// Pipeline-only type. `epic_children_for` is now a thin wrapper over
     /// this.
+    ///
+    /// O(epics) linear `find_map` — deliberately NOT cached. Every call
+    /// site reachable without a preceding `rebuild_board_sidebar`/
+    /// `rebuild_pipeline_sidebar` pass (plenty of pure-helper unit tests
+    /// call this directly against a freshly built `CoordApp` fixture) needs
+    /// a correct answer regardless of call order, and `data.epic_children`
+    /// is normally small (one entry per epic, not per backlog issue) — this
+    /// scan is cheap *by itself*. What is NOT cheap is calling it once per
+    /// row of the WHOLE backlog, which is exactly what
+    /// `board_globally_nested_children`/`board_epic_child_parents` used to
+    /// do; see `Self::epic_children_lookup` for the indexed fast path those
+    /// two now use instead.
     pub(crate) fn epic_children_for_repo_issue(
         &self,
         repo_name: &str,
@@ -3150,6 +3162,29 @@ impl CoordApp {
                 None
             }
         })
+    }
+
+    /// #134: `(repo_name, tracking_issue) -> children`, built fresh — O(epics)
+    /// — every time this is called. Unlike a self-cached index, there is
+    /// nothing to invalidate: the map is a local value that lives only as
+    /// long as the caller's one pass, so it is always exactly as fresh as
+    /// `self.data.epic_children` at the moment of the call — the same
+    /// freshness guarantee `board_issues_cache` itself already relies on.
+    ///
+    /// For a caller that resolves one `(repo, issue)` at a time, go through
+    /// `epic_children_for_repo_issue` instead — building this map first
+    /// would cost more than the linear scan it replaces. This is for a
+    /// caller that resolves MANY rows per call, where a single O(epics)
+    /// build amortizes across every one of them (`board_globally_nested_children`/
+    /// `board_epic_child_parents`, each O(backlog) rows per Board rebuild).
+    pub(crate) fn epic_children_lookup(&self) -> std::collections::HashMap<(&str, u64), &[EpicChild]> {
+        let mut map = std::collections::HashMap::new();
+        for ec in &self.data.epic_children {
+            if !ec.children.is_empty() {
+                map.insert((ec.repo_name.as_str(), ec.tracking_issue), ec.children.as_slice());
+            }
+        }
+        map
     }
 
     /// #1197: compute the [`EpicNesting`] for one leaf-row bucket (a

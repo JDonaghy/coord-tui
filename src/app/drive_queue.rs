@@ -1302,11 +1302,16 @@ impl CoordApp {
         // — not just quadraui#3341's DataTable/Sidebar windowing — is where
         // the missing cost is.
         let __perf_start = std::time::Instant::now();
+        // PERF FIX: computed ONCE for the whole call, not once (or twice,
+        // counting `queue_epic_cell`'s own former call) per row — see
+        // `queue_row`'s doc comment for why that was the actual ~45ms/call
+        // cost this panel was paying.
+        let alias_repos = self.drive_queue_alias_repos();
         let mut rows: Vec<QueueRow> = self
             .drive_queue_entries()
             .into_iter()
             .filter(|e| is_pending(e) || is_holding(e))
-            .map(|e| self.queue_row(e))
+            .map(|e| self.queue_row(e, &alias_repos))
             .collect();
         if let Some((col, dir)) = self.queue_sort {
             // Stable, so ties keep the queue's own run order — the
@@ -1330,7 +1335,16 @@ impl CoordApp {
 
     /// Project one wire entry into its rendered cells plus the raw values
     /// the grid sorts, reorders and builds a row menu from.
-    fn queue_row(&self, e: &BoardDriveQueueEntry) -> QueueRow {
+    // PERF FIX (coord-tui queue-panel lag): `alias_repos` used to be computed
+    // here AND again inside `queue_epic_cell` — both calls rebuilding a fresh
+    // `BTreeSet<String>` out of every assignment/open-issue/machine in the
+    // fleet, on every row. With 43 rows and ~2200 fleet-wide items that's
+    // ~189,000 heap-allocating set insertions per `queue_rows()` call — the
+    // measured ~45ms/call, ~35s total over one short interactive session,
+    // that was the actual cause of the reported scroll/arrow/click lag (far
+    // bigger than quadraui#3341 or the DataTable items_window gap). Fix:
+    // `queue_rows()` computes it ONCE and threads it through.
+    fn queue_row(&self, e: &BoardDriveQueueEntry, alias_repos: &[String]) -> QueueRow {
         let or_dash = |s: String| {
             if s.is_empty() {
                 QUEUE_EMPTY_CELL.to_string()
@@ -1341,10 +1355,6 @@ impl CoordApp {
         let work_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "work");
         let smoke_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "smoke");
         let review_count = self.queue_assignment_count(&e.repo_name, e.issue_number, "review");
-        // #130: ONE repo list for every alias on this row — `Issue` and
-        // `After` must never disagree about what `Q`-colliding repo a given
-        // entry's key names.
-        let alias_repos = self.drive_queue_alias_repos();
         QueueRow {
             repo_name: e.repo_name.clone(),
             issue_number: e.issue_number,
@@ -1362,8 +1372,8 @@ impl CoordApp {
                 // visual noise competing with the epic keys it exists to
                 // make scannable. Do not "restore consistency" with the
                 // other `or_dash`-wrapped cells here.
-                self.queue_epic_cell(&e.repo_name, e.issue_number),
-                alias_queue_key(&e.key(), &alias_repos),
+                self.queue_epic_cell(&e.repo_name, e.issue_number, alias_repos),
+                alias_queue_key(&e.key(), alias_repos),
                 or_dash(self.queue_issue_title(&e.repo_name, e.issue_number)),
                 or_dash(queue_state_cell(e)),
                 or_dash(self.queue_live_machine(e).unwrap_or_default()),
@@ -1497,7 +1507,7 @@ impl CoordApp {
     /// matches. `epic_children` is empty on daemons older than #1195, so
     /// this simply finds nothing and every Epic cell renders blank — no
     /// panic, no hidden rows.
-    fn queue_epic_cell(&self, repo: &str, issue_number: i64) -> String {
+    fn queue_epic_cell(&self, repo: &str, issue_number: i64, alias_repos: &[String]) -> String {
         let Ok(issue_number) = u64::try_from(issue_number) else {
             return String::new();
         };
@@ -1507,7 +1517,7 @@ impl CoordApp {
             .find(|ec| {
                 ec.repo_name == repo && ec.children.iter().any(|c| c.number == issue_number)
             })
-            .map(|ec| alias_queue_key(&format!("{repo}#{}", ec.tracking_issue), &self.drive_queue_alias_repos()))
+            .map(|ec| alias_queue_key(&format!("{repo}#{}", ec.tracking_issue), alias_repos))
             .unwrap_or_default()
     }
 

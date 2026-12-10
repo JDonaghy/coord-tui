@@ -1296,6 +1296,12 @@ impl CoordApp {
     /// hides one is the same defect #1855 fixes in the report's summary
     /// line.
     pub(crate) fn queue_rows(&self) -> Vec<QueueRow> {
+        // PERF-INVESTIGATION (temporary, see coord-tui perf lag issue): time
+        // the whole uncached rebuild and log the collection sizes it's O(n)
+        // (or worse, per-row) against, so a live run tells us whether this
+        // — not just quadraui#3341's DataTable/Sidebar windowing — is where
+        // the missing cost is.
+        let __perf_start = std::time::Instant::now();
         let mut rows: Vec<QueueRow> = self
             .drive_queue_entries()
             .into_iter()
@@ -1307,6 +1313,18 @@ impl CoordApp {
             // meaningful secondary key for every column here.
             rows.sort_by(|a, b| queue_compare_rows(a, b, col, dir));
         }
+        crate::perf_log::log_line(
+            "queue_rows",
+            __perf_start.elapsed(),
+            &format!(
+                "rows={} assignments={} open_issues={} drive_queue={} epic_children={}",
+                rows.len(),
+                self.data.assignments.len(),
+                self.data.open_issues.len(),
+                self.data.drive_queue.len(),
+                self.data.epic_children.len(),
+            ),
+        );
         rows
     }
 
@@ -1864,13 +1882,31 @@ impl CoordApp {
         // is what lets the clamp land BEFORE this frame paints, not after —
         // clamping post-paint would still ship one fully mis-rendered frame
         // per resize, exactly the bug this fixes.
+        // PERF-INVESTIGATION (temporary): `items_window` is hardcoded to
+        // `None` above — the probe AND the real paint below both lay out
+        // every row in `table.rows`, not just what's visible in `list_rect`.
+        // Timed separately from `queue_rows()`'s row-building cost (above)
+        // so a live run tells us whether the lag is in building the rows,
+        // painting them twice unwindowed, or both.
+        let __perf_start_probe = std::time::Instant::now();
         let probe = data_table_layout(backend, list_rect, &table);
+        crate::perf_log::log_line(
+            "queue_data_table_layout_probe",
+            __perf_start_probe.elapsed(),
+            &format!("rows={}", table.rows.len()),
+        );
         let visible_w = (probe.viewport_width - probe.scrollbar_width).max(1.0);
         let clamped_h_scroll =
             Self::queue_clamp_h_scroll(self.queue_h_scroll.get(), probe.content_width, visible_w);
         self.queue_h_scroll.set(clamped_h_scroll);
         table.h_scroll = clamped_h_scroll;
+        let __perf_start_paint = std::time::Instant::now();
         let layout = draw_data_table(backend, list_rect, &table);
+        crate::perf_log::log_line(
+            "queue_draw_data_table",
+            __perf_start_paint.elapsed(),
+            &format!("rows={}", table.rows.len()),
+        );
         // Cached WITH the rect it was painted into — the Reports pattern,
         // not Audit's. This table does not necessarily start at the main
         // panel's origin, so a bare `pos - main_b` would mis-hit-test.

@@ -7,7 +7,6 @@
 mod app;
 pub mod boot;
 mod commands;
-pub(crate) mod perf_log;
 pub mod settings;
 pub use app::CoordApp;
 

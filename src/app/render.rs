@@ -65,12 +65,6 @@ impl ShellApp for CoordApp {
     }
 
     fn render_content(&self, backend: &mut dyn Backend, layout: &ShellLayout) {
-        // PERF-INVESTIGATION (temporary, see coord-tui perf lag issue):
-        // total per-frame render time, labelled by which sidebar/panel is
-        // active so a live run can tell whether the lag tracks the Queue
-        // panel specifically.
-        let __perf_start = std::time::Instant::now();
-        let __perf_view = format!("{:?}", self.active_view);
         // Push the active theme to the backend at the start of every frame.
         // This ensures (a) content is always painted with the user's chosen
         // palette, and (b) the shell chrome (drawn by ShellAdapter *before*
@@ -820,8 +814,6 @@ impl ShellApp for CoordApp {
         // Same z-order reasoning as the issue finder / command palette
         // above. No-op when closed.
         self.render_doc_tab_picker(backend, layout.main_content_bounds);
-
-        crate::perf_log::log_line("render_content", __perf_start.elapsed(), &__perf_view);
     }
 
     fn handle(
@@ -830,18 +822,7 @@ impl ShellApp for CoordApp {
         backend: &mut dyn Backend,
         ctx: &ShellContext,
     ) -> Reaction {
-        // PERF-INVESTIGATION (temporary, see coord-tui perf lag issue):
-        // total event-routing time, labelled by a cheap event discriminant
-        // so a live run tells us whether the lag is in handling the
-        // scroll/arrow/click event itself or in the render it triggers.
-        let __perf_start = std::time::Instant::now();
-        let __perf_event_kind = format!("{event:?}");
-        let __perf_event_kind = __perf_event_kind
-            .split(|c: char| c == '(' || c == '{' || c.is_whitespace())
-            .next()
-            .unwrap_or("?");
         let reaction = self.dispatch_handle(event, backend, ctx);
-        crate::perf_log::log_line("handle", __perf_start.elapsed(), __perf_event_kind);
         // #81: reconcile the activity bar with `nerd_font_icons` *after*
         // dispatch, so flipping the Settings toggle repaints the bar on the
         // very next frame instead of waiting for a restart.

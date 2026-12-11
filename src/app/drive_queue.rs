@@ -1296,9 +1296,14 @@ impl CoordApp {
     /// hides one is the same defect #1855 fixes in the report's summary
     /// line.
     pub(crate) fn queue_rows(&self) -> Vec<QueueRow> {
-        // Computed ONCE for the whole call, not once (or twice, counting
-        // `queue_epic_cell`'s own former call) per row — see `queue_row`'s
-        // doc comment for why that was costing ~45ms/call, measured live.
+        // #130: ONE repo list for every alias in the whole grid — `Issue`
+        // and `After` must never disagree about what `Q`-colliding repo a
+        // given entry's key names, which a per-row (or, as this used to do,
+        // per-cell) rebuild can't guarantee any more cheaply than this does.
+        // Also, as of this fix, computed ONCE for the whole call rather than
+        // once (or twice, counting `queue_epic_cell`'s own former call) per
+        // row — see `queue_row`'s doc comment for why that was costing
+        // ~45ms/call, measured live.
         let alias_repos = self.drive_queue_alias_repos();
         let mut rows: Vec<QueueRow> = self
             .drive_queue_entries()

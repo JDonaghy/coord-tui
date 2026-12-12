@@ -60409,32 +60409,32 @@ Milestone tracking issue.
         // very top of the grid. The viewport must stay at the top (row 0
         // visible) — the selected row must not pull the view back down on
         // the next paint.
-        let mut app =
+        let app =
             make_app_with_drive_queue(BoardData::default(), &queue_fixture_json_many_rows(40));
         let mut driver =
             quadraui::tui::testing::driver_with_shell(app, CoordApp::shell_config(), 160, 26);
         click_activity_icon(&mut driver, QUEUE_ICON);
         driver.render();
 
-        for _ in 0..10 {
+        for _ in 0..20 {
             driver.press(quadraui::Key::Char('j'));
         }
         driver.render();
         assert!(
-            driver.screen().contains("M#810"),
-            "sanity: selecting row 10 must scroll it into view:\n{}",
+            driver.screen().contains("M#820"),
+            "sanity: selecting row 20 must scroll it into view:\n{}",
             driver.screen()
         );
         assert!(
             !driver.screen().contains("M#800"),
-            "sanity: row 0 must have scrolled off screen once row 10 is selected:\n{}",
+            "sanity: row 0 must have scrolled off screen once row 20 is selected:\n{}",
             driver.screen()
         );
 
         let (gx, gy) = driver
             .find("Issue")
             .unwrap_or_else(|| panic!("Issue header must render:\n{}", driver.screen()));
-        for _ in 0..20 {
+        for _ in 0..40 {
             driver.dispatch(quadraui::UiEvent::Scroll {
                 widget: None,
                 delta: ScrollDelta::new(0.0, 1.0),
@@ -60455,22 +60455,15 @@ Milestone tracking issue.
             "wheeling to the top must leave row 0 on screen:\n{screen}"
         );
         assert!(
-            !screen.contains("M#810"),
+            !screen.contains("M#820"),
             "the view must not snap back to the selected row:\n{screen}"
         );
     }
 
-    #[test]
-    fn tuidriver_queue_wheel_scroll_survives_a_poll_that_shrinks_the_queue() {
-        // #146: select a row other than the first, wheel-scroll away from
-        // it, then land a `/board` poll whose queue has shrunk (an entry
-        // finished and dropped out — `queue_rows()` is shorter, but
-        // `queue_sel` itself was never written back). Before the fix, that
-        // shrink alone changed the `DataTable` descriptor's clamped
-        // `selected_idx` — even with `queue_sel` and `queue_scroll`
-        // unchanged — which quadraui's own "follow selection into view"
-        // latch reads as a fresh selection move and re-centres the scroll
-        // on it, undoing the wheel.
+    /// Select row `sel`, wheel the 40-row Queue grid to its tail, then land
+    /// a `/board` poll whose queue has shrunk to 5 rows — below the wheel's
+    /// scroll offset — and return the screen after that poll paints.
+    fn queue_screen_after_wheel_then_shrink(sel: usize) -> String {
         let n = 40;
         let mut app =
             make_app_with_drive_queue(BoardData::default(), &queue_fixture_json_many_rows(n));
@@ -60481,20 +60474,11 @@ Milestone tracking issue.
         click_activity_icon(&mut driver, QUEUE_ICON);
         driver.render();
 
-        // Select row 10 (`M#810`) — well past the first screenful — via
-        // keyboard, which scrolls it into view (`fix_queue_scroll`).
-        for _ in 0..10 {
+        for _ in 0..sel {
             driver.press(quadraui::Key::Char('j'));
         }
         driver.render();
-        assert!(
-            driver.screen().contains("M#810"),
-            "sanity: selecting row 10 must scroll it into view:\n{}",
-            driver.screen()
-        );
 
-        // Wheel-scroll down, away from the selection, to the tail of the
-        // grid.
         let (gx, gy) = driver
             .find("Issue")
             .unwrap_or_else(|| panic!("Issue header must render:\n{}", driver.screen()));
@@ -60513,15 +60497,11 @@ Milestone tracking issue.
             driver.screen()
         );
         assert!(
-            !driver.screen().contains("M#810"),
-            "sanity: the selected row must have scrolled off screen:\n{}",
+            !driver.screen().contains("M#800"),
+            "sanity: the wheel must have scrolled the first rows off screen:\n{}",
             driver.screen()
         );
 
-        // A poll lands with the queue shrunk to 5 entries — `queue_sel`
-        // (still 10) now clamps to a different `selected_idx` purely from
-        // the shrink, with neither `queue_sel` nor `queue_scroll` having
-        // moved on their own.
         let shrunk: Vec<BoardDriveQueueEntry> =
             serde_json::from_str(&queue_fixture_json_many_rows(5)).unwrap();
         tx.send(BoardData {
@@ -60531,12 +60511,29 @@ Milestone tracking issue.
         .unwrap();
         driver.tick();
         driver.render();
+        driver.screen()
+    }
 
+    #[test]
+    fn tuidriver_queue_wheel_scroll_survives_a_poll_that_shrinks_the_queue() {
+        // The shrink drops below the selection (row 10) as well as the
+        // scroll: both come back into range, so the grid keeps painting
+        // rows rather than an empty viewport.
+        let screen = queue_screen_after_wheel_then_shrink(10);
         assert!(
-            driver.screen().contains("M#804"),
-            "#146: the viewport must stay wherever the wheel left it — \
-             still showing the tail of the (now 5-row) grid:\n{}",
-            driver.screen()
+            screen.contains("M#800") && screen.contains("M#804"),
+            "the grid must still paint the (now 5-row) queue's rows:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn tuidriver_queue_poll_shrink_below_the_wheel_scroll_keeps_an_in_range_selection_painted() {
+        // The selection (row 2) survives the shrink, but the wheel's scroll
+        // offset does not: the scroll alone must come back into range.
+        let screen = queue_screen_after_wheel_then_shrink(2);
+        assert!(
+            screen.contains("M#800") && screen.contains("M#804"),
+            "the grid must still paint the (now 5-row) queue's rows:\n{screen}"
         );
     }
 

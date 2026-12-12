@@ -1884,7 +1884,7 @@ impl CoordApp {
             Self::queue_clamp_h_scroll(self.queue_h_scroll.get(), probe.content_width, visible_w);
         self.queue_h_scroll.set(clamped_h_scroll);
         table.h_scroll = clamped_h_scroll;
-        let layout = draw_data_table(backend, list_rect, &table);
+        let layout = draw_data_table_app_scrolled(backend, list_rect, &table);
         // Cached WITH the rect it was painted into — the Reports pattern,
         // not Audit's. This table does not necessarily start at the main
         // panel's origin, so a bare `pos - main_b` would mis-hit-test.

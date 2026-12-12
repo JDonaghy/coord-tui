@@ -60404,6 +60404,86 @@ Milestone tracking issue.
     }
 
     #[test]
+    fn tuidriver_queue_wheel_scroll_survives_a_poll_that_shrinks_the_queue() {
+        // #146: select a row other than the first, wheel-scroll away from
+        // it, then land a `/board` poll whose queue has shrunk (an entry
+        // finished and dropped out — `queue_rows()` is shorter, but
+        // `queue_sel` itself was never written back). Before the fix, that
+        // shrink alone changed the `DataTable` descriptor's clamped
+        // `selected_idx` — even with `queue_sel` and `queue_scroll`
+        // unchanged — which quadraui's own "follow selection into view"
+        // latch reads as a fresh selection move and re-centres the scroll
+        // on it, undoing the wheel.
+        let n = 40;
+        let mut app =
+            make_app_with_drive_queue(BoardData::default(), &queue_fixture_json_many_rows(n));
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.pending_data = Some(rx);
+        let mut driver =
+            quadraui::tui::testing::driver_with_shell(app, CoordApp::shell_config(), 160, 26);
+        click_activity_icon(&mut driver, QUEUE_ICON);
+        driver.render();
+
+        // Select row 10 (`M#810`) — well past the first screenful — via
+        // keyboard, which scrolls it into view (`fix_queue_scroll`).
+        for _ in 0..10 {
+            driver.press(quadraui::Key::Char('j'));
+        }
+        driver.render();
+        assert!(
+            driver.screen().contains("M#810"),
+            "sanity: selecting row 10 must scroll it into view:\n{}",
+            driver.screen()
+        );
+
+        // Wheel-scroll down, away from the selection, to the tail of the
+        // grid.
+        let (gx, gy) = driver
+            .find("Issue")
+            .unwrap_or_else(|| panic!("Issue header must render:\n{}", driver.screen()));
+        for _ in 0..40 {
+            driver.dispatch(quadraui::UiEvent::Scroll {
+                widget: None,
+                delta: ScrollDelta::new(0.0, -1.0),
+                position: Point::new(gx, gy),
+            });
+        }
+        driver.render();
+        let last_issue = format!("M#{}", 800 + n - 1);
+        assert!(
+            driver.screen().contains(&last_issue),
+            "sanity: the wheel must reach the last row:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen().contains("M#810"),
+            "sanity: the selected row must have scrolled off screen:\n{}",
+            driver.screen()
+        );
+
+        // A poll lands with the queue shrunk to 5 entries — `queue_sel`
+        // (still 10) now clamps to a different `selected_idx` purely from
+        // the shrink, with neither `queue_sel` nor `queue_scroll` having
+        // moved on their own.
+        let shrunk: Vec<BoardDriveQueueEntry> =
+            serde_json::from_str(&queue_fixture_json_many_rows(5)).unwrap();
+        tx.send(BoardData {
+            drive_queue: shrunk,
+            ..BoardData::default()
+        })
+        .unwrap();
+        driver.tick();
+        driver.render();
+
+        assert!(
+            driver.screen().contains("M#804"),
+            "#146: the viewport must stay wherever the wheel left it — \
+             still showing the tail of the (now 5-row) grid:\n{}",
+            driver.screen()
+        );
+    }
+
+    #[test]
     fn tuidriver_queue_detail_scrollbar_thumb_drag_scrolls_the_detail_pane() {
         // #2017 acceptance 6: the detail pane must paint a real vertical
         // scrollbar (`show_v_scrollbar: true`, wired through

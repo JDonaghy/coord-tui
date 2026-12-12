@@ -60404,6 +60404,63 @@ Milestone tracking issue.
     }
 
     #[test]
+    fn tuidriver_queue_wheel_back_to_top_does_not_snap_to_the_selected_row() {
+        // Select a row below the first screenful, then wheel back up to the
+        // very top of the grid. The viewport must stay at the top (row 0
+        // visible) — the selected row must not pull the view back down on
+        // the next paint.
+        let mut app =
+            make_app_with_drive_queue(BoardData::default(), &queue_fixture_json_many_rows(40));
+        let mut driver =
+            quadraui::tui::testing::driver_with_shell(app, CoordApp::shell_config(), 160, 26);
+        click_activity_icon(&mut driver, QUEUE_ICON);
+        driver.render();
+
+        for _ in 0..10 {
+            driver.press(quadraui::Key::Char('j'));
+        }
+        driver.render();
+        assert!(
+            driver.screen().contains("M#810"),
+            "sanity: selecting row 10 must scroll it into view:\n{}",
+            driver.screen()
+        );
+        assert!(
+            !driver.screen().contains("M#800"),
+            "sanity: row 0 must have scrolled off screen once row 10 is selected:\n{}",
+            driver.screen()
+        );
+
+        let (gx, gy) = driver
+            .find("Issue")
+            .unwrap_or_else(|| panic!("Issue header must render:\n{}", driver.screen()));
+        for _ in 0..20 {
+            driver.dispatch(quadraui::UiEvent::Scroll {
+                widget: None,
+                delta: ScrollDelta::new(0.0, 1.0),
+                position: Point::new(gx, gy),
+            });
+            driver.render();
+        }
+        // Several more paints with no input — the "after scrolling stops"
+        // half of the report.
+        for _ in 0..3 {
+            driver.tick();
+            driver.render();
+        }
+
+        let screen = driver.screen();
+        assert!(
+            screen.contains("M#800"),
+            "wheeling to the top must leave row 0 on screen:\n{screen}"
+        );
+        assert!(
+            !screen.contains("M#810"),
+            "the view must not snap back to the selected row:\n{screen}"
+        );
+    }
+
+    #[test]
     fn tuidriver_queue_wheel_scroll_survives_a_poll_that_shrinks_the_queue() {
         // #146: select a row other than the first, wheel-scroll away from
         // it, then land a `/board` poll whose queue has shrunk (an entry

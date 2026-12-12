@@ -197,8 +197,8 @@ use self::doc_tabs::{
 };
 #[allow(unused_imports)]
 use self::contract::{
-    data_table_layout, draw_data_table, draw_list_view, draw_placed_context_menu,
-    draw_placed_dialog, draw_unhovered, toolbar_hover, InjectChat, PaletteModal,
+    data_table_layout, draw_data_table, draw_data_table_app_scrolled, draw_list_view,
+    draw_placed_context_menu, draw_placed_dialog, draw_unhovered, toolbar_hover, InjectChat, PaletteModal,
 };
 #[allow(unused_imports)]
 use quadraui::DrawsPrimitives;
@@ -6296,26 +6296,13 @@ impl CoordApp {
                 } else {
                     self.machine_sel = 0;
                 }
-                // #146: clamp `queue_sel` itself here, the same way
-                // `machine_sel` is clamped just above, rather than leaving it
-                // to `render_queue_panel`'s read-only `.min(rows.len() - 1)`.
-                // A poll that drops a finished entry out of the queue (the
-                // common case — see `queue_selected_row`'s own doc comment)
-                // shrinks `queue_rows()` without `queue_sel` itself moving,
-                // so the read-only clamp changes the `DataTable` descriptor's
-                // `selected_idx` on its own. quadraui's `DataTable` reads any
-                // change in `selected_idx` as a fresh selection move and
-                // re-centres its scroll on it (`follow_selection` in
-                // quadraui's `data_table.rs`) — independently of whatever
-                // `queue_scroll` the wheel handler had set, which is exactly
-                // the snap-back this issue reports, landing on whichever poll
-                // tick follows a wheel scroll. Clamping the real field here
-                // keeps the descriptor's `selected_idx` numerically stable
-                // across a shrink unless the selection genuinely needs to
-                // move, and routes that case through `queue_set_sel` +
-                // `fix_queue_scroll` — the same pair every other
-                // selection-moving call site already uses — so a clamp that
-                // DOES change the selection still keeps it on screen.
+                // A poll that drops finished entries shrinks `queue_rows()`
+                // under both `queue_sel` and `queue_scroll`. Pull the
+                // selection back onto the last row (scrolling it into view,
+                // as every other selection move does), and pull a wheel
+                // scroll that now points past the shorter grid back so its
+                // last page is showing — the grid paints `queue_scroll` as
+                // is, so an out-of-range offset would paint an empty grid.
                 let q = self.queue_rows().len();
                 if self.queue_sel >= q {
                     self.queue_set_sel(q.saturating_sub(1));
@@ -6324,6 +6311,8 @@ impl CoordApp {
                     // comment) — after that the real painted viewport wins.
                     self.fix_queue_scroll(1);
                 }
+                let visible = self.queue_table_visible_rows().unwrap_or(1).max(1);
+                self.queue_scroll = self.queue_scroll.min(q.saturating_sub(visible));
                 // Update last-contact timestamps for machines whose health
                 // fetch succeeded this cycle (version is Some).
                 for machine in &self.data.machines {

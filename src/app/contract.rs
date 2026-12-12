@@ -249,6 +249,31 @@ pub(crate) fn draw_data_table(
     draw_unhovered(backend, rect, table).layout
 }
 
+/// [`draw_data_table`] for a table whose scroll the app owns outright: the
+/// app keeps the selection in view itself on the moves that should reveal
+/// it, and lets the mouse wheel move `scroll_offset` away from the
+/// selection freely.
+///
+/// A bare `draw_data_table` lets the widget's `settle` treat a
+/// `selected_idx` it has not followed yet as a fresh selection to scroll
+/// into view, and latch that followed offset against the descriptor's
+/// `scroll_offset` of the moment. When that offset is 0, every later frame
+/// that sends `scroll_offset: 0` paints at the latched offset instead, so
+/// the wheel can never reach the top rows while a lower row is selected.
+/// Lending a fresh state that has already "followed" this frame's
+/// `selected_idx` keeps `settle` from following, so the table paints at
+/// exactly `table.scroll_offset`.
+pub(crate) fn draw_data_table_app_scrolled(
+    backend: &mut dyn Backend,
+    rect: Rect,
+    table: &DataTable,
+) -> DataTableLayout {
+    let mut state = quadraui::primitives::data_table::DataTableState::default();
+    state.followed_selection = Some(table.selected_idx);
+    let (_, layout) = lend_widget_state(table.id, state, || draw_data_table(backend, rect, table));
+    layout
+}
+
 /// The table-local geometry `draw_data_table` would paint `table` with at
 /// `rect`, without painting it.
 pub(crate) fn data_table_layout(
